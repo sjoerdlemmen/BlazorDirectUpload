@@ -41,6 +41,20 @@ public sealed class DirectUploadClientOptions
     /// </summary>
     public string? ResumeScope { get; set; }
 
+    /// <summary>
+    /// Pauses an upload that is sending parts when the browser reports that it went offline (or a part
+    /// fails while it is offline) instead of spending its retry attempts, and continues it when the browser is back online.
+    /// The handle shows <see cref="UploadStatus.Paused"/> with <see cref="UploadHandle.PauseReason"/>
+    /// <see cref="UploadPauseReason.Offline"/>. Default true.
+    /// </summary>
+    /// <remarks>
+    /// Relies on the browser's online/offline signal. A network that is up but cannot reach storage is
+    /// not "offline": those failures still count as attempts. The single <c>start</c> and <c>complete</c>
+    /// requests are not paused and fail when offline. On Blazor Server the circuit is offline too, so the
+    /// handle may only learn about the pause once the circuit reconnects.
+    /// </remarks>
+    public bool PauseWhileOffline { get; set; } = true;
+
     internal DirectUploadClientOptions Clone() => new()
     {
         Endpoint = Endpoint,
@@ -50,6 +64,7 @@ public sealed class DirectUploadClientOptions
         UrlBatchSize = UrlBatchSize,
         Resumable = Resumable,
         ResumeScope = ResumeScope,
+        PauseWhileOffline = PauseWhileOffline,
         Headers = new Dictionary<string, string>(Headers),
     };
 

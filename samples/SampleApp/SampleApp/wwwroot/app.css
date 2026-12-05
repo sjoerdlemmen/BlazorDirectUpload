@@ -49,3 +49,8 @@ main { max-width: 48rem; }
 .resumable { border: 1px dashed #c90; border-radius: 6px; padding: .5rem .75rem; margin: 1rem 0; }
 .resumable h2 { font-size: 1rem; margin: 0; }
 .resumable ul { padding-left: 1.2rem; margin: .25rem 0; }
+.dropzone { display: block; border: 2px dashed #999; border-radius: 8px; padding: 1.5rem; text-align: center; cursor: pointer; color: #555; }
+.dropzone:focus-within { outline: 2px solid #1b6ec2; outline-offset: 2px; }
+.dropzone[data-dragover] { border-color: #1b6ec2; background: #eef5fc; color: #1b6ec2; }
+.dropzone.disabled { cursor: default; opacity: .6; }
+.uploads .offline { color: #a65f00; font-size: .9rem; margin-right: .5rem; }

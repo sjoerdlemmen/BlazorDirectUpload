@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Authors>Sjoerd Lemmen</Authors>
     <Copyright>Copyright (c) 2026 Sjoerd Lemmen</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

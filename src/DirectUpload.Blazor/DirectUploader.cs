@@ -28,7 +28,27 @@ public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOpt
     /// the upload is running; the transfer continues in the browser and reports back to the handle.
     /// </summary>
     /// <exception cref="InvalidOperationException">No file is selected at that index.</exception>
-    public async Task<UploadHandle> StartAsync(ElementReference input, int fileIndex = 0, DirectUploadClientOptions? options = null)
+    public Task<UploadHandle> StartAsync(ElementReference input, int fileIndex = 0, DirectUploadClientOptions? options = null) =>
+        StartAsync(input, fileIndex, options, selection: null);
+
+    /// <summary>
+    /// Snapshots the files currently selected in <paramref name="input"/>. Starting from the snapshot
+    /// keeps a loop over the files correct when new files are dropped or picked meanwhile.
+    /// </summary>
+    internal async Task TrackSelectionsAsync(ElementReference input)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("trackSelections", input);
+    }
+
+    internal async Task<(int Token, IReadOnlyList<SelectedFile> Files)> SelectFilesAsync(ElementReference input)
+    {
+        var module = await GetModuleAsync();
+        var selection = await module.InvokeAsync<Selection>("selectFiles", input);
+        return (selection.Token, selection.Files);
+    }
+
+    internal async Task<UploadHandle> StartAsync(ElementReference input, int fileIndex, DirectUploadClientOptions? options, int? selection)
     {
         var config = (options ?? defaults.Value).Clone();
         config.Validate();
@@ -37,7 +57,7 @@ public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOpt
         var handle = new UploadHandle(Guid.NewGuid().ToString("N"), (method, id) => module.InvokeAsync<bool>(method, id).AsTask());
         try
         {
-            handle.File = await module.InvokeAsync<SelectedFile>("start", handle.Id, input, fileIndex, config, handle.Reference);
+            handle.File = await module.InvokeAsync<SelectedFile>("start", handle.Id, input, fileIndex, config, handle.Reference, selection);
         }
         catch (JSException ex)
         {
@@ -82,6 +102,15 @@ public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOpt
             throw new InvalidOperationException(ex.Message, ex);
         }
     }
+
+    /// <summary>Lets <paramref name="zone"/> take dropped files for <paramref name="input"/> (see <see cref="DirectUploadDropZone"/>).</summary>
+    internal async Task AttachDropZoneAsync(ElementReference zone, ElementReference input, DotNetObjectReference<DirectUploadDropZone> callbacks)
+    {
+        var module = await GetModuleAsync();
+        await module.InvokeVoidAsync("attachDropZone", zone, input, callbacks);
+    }
+
+    private sealed record Selection(int Token, SelectedFile[] Files);
 
     private sealed record ResumableRecord(string Id, string FileName, long Size, long BytesUploaded, long StartedAt, long ExpiresAt);
 

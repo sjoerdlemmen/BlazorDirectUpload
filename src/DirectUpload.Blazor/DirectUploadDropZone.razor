@@ -1,0 +1,79 @@
+@namespace DirectUpload.Blazor
+@using Microsoft.JSInterop
+@implements IDisposable
+@inject DirectUploader Uploader
+
+<label @ref="_zone" @attributes="AdditionalAttributes">
+    <DirectUploadInput @ref="_input" @attributes="InputAttributes" style="@HiddenInputStyle"
+                       AutoStart="AutoStart" Options="Options"
+                       OnFilesSelected="OnFilesSelected" OnUploadStarted="OnUploadStarted" OnError="OnError" />
+    @ChildContent
+</label>
+
+@code {
+    // Visually hidden but still focusable and clickable through the label, so keyboard users can open
+    // the file picker. Style focus with :focus-within on the zone.
+    private const string HiddenInputStyle =
+        "position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0";
+
+    private ElementReference _zone;
+    private DirectUploadInput _input = null!;
+    private DotNetObjectReference<DirectUploadDropZone>? _reference;
+
+    /// <summary>What the zone shows, e.g. "Drop files here or click to browse".</summary>
+    [Parameter] public RenderFragment? ChildContent { get; set; }
+
+    /// <summary>Start an upload for every dropped or picked file right away.</summary>
+    [Parameter] public bool AutoStart { get; set; }
+
+    /// <summary>Per-zone options; falls back to the defaults from <c>AddDirectUploadClient</c>.</summary>
+    [Parameter] public DirectUploadClientOptions? Options { get; set; }
+
+    /// <summary>Raised after files were dropped or picked (metadata only).</summary>
+    [Parameter] public EventCallback<IReadOnlyList<SelectedFile>> OnFilesSelected { get; set; }
+
+    /// <summary>
+    /// Raised for dropped files that were not taken: they do not match the input's <c>accept</c>, are a
+    /// folder, or are extra files dropped on an input without <c>multiple</c>.
+    /// </summary>
+    [Parameter] public EventCallback<IReadOnlyList<SelectedFile>> OnFilesRejected { get; set; }
+
+    /// <summary>Raised for each upload started by <see cref="AutoStart"/> or <see cref="StartUploadAsync"/>.</summary>
+    [Parameter] public EventCallback<UploadHandle> OnUploadStarted { get; set; }
+
+    /// <summary>Raised when an automatic start fails. Without a handler the exception propagates.</summary>
+    [Parameter] public EventCallback<Exception> OnError { get; set; }
+
+    /// <summary>
+    /// Attributes for the hidden file input, such as <c>accept</c>, <c>multiple</c>, <c>disabled</c> or <c>id</c>.
+    /// Dropped files are checked against <c>accept</c> and <c>multiple</c> too, and a disabled input takes no drops.
+    /// </summary>
+    [Parameter] public IReadOnlyDictionary<string, object>? InputAttributes { get; set; }
+
+    /// <summary>
+    /// Attributes for the zone (a <c>label</c> element), such as <c>class</c>. While files are dragged over it,
+    /// the zone has a <c>data-dragover</c> attribute to style.
+    /// </summary>
+    [Parameter(CaptureUnmatchedValues = true)] public IReadOnlyDictionary<string, object>? AdditionalAttributes { get; set; }
+
+    /// <summary>The hidden file input element.</summary>
+    public ElementReference InputElement => _input.Element;
+
+    /// <summary>Starts uploading the selected file at <paramref name="fileIndex"/>.</summary>
+    public Task<UploadHandle> StartUploadAsync(int fileIndex = 0) => _input.StartUploadAsync(fileIndex);
+
+    /// <summary>Called from JavaScript.</summary>
+    [JSInvokable]
+    public Task NotifyFilesRejected(SelectedFile[] files) => OnFilesRejected.InvokeAsync(files);
+
+    /// <inheritdoc />
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender) return; // only runs once the component is interactive
+        _reference = DotNetObjectReference.Create(this);
+        await Uploader.AttachDropZoneAsync(_zone, _input.Element, _reference);
+    }
+
+    /// <inheritdoc />
+    public void Dispose() => _reference?.Dispose();
+}

@@ -24,6 +24,19 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
 - [x] E2E fixture pins local storage via env vars, so R2 user secrets never leak into local/CI runs
 - [x] Project CLAUDE.md (ground rules, layout, build/test, pitfalls); sample comment lists /parts
 
+## v0.3 plan / status
+- [x] Pause while offline (`PauseWhileOffline`, `UploadHandle.PauseReason`; pause state rides on `OnProgress`)
+- [x] `<DirectUploadDropZone>` (drop or click, accept/multiple check, `OnFilesRejected`, `data-dragover`)
+- [x] Fix: resume landing before `waitForResume` hung the upload; pause branch no longer awaits .NET
+- [x] Review fixes: .NET callbacks never awaited (Blazor Server drops calls while reconnecting), final
+      callback re-sent until answered, pause state repeated via OnProgress, selection snapshots per change
+      event (two quick drops), offline pause only in the transfer phase, accept/folder nits
+- [x] Sample uses the drop zone, shows offline pauses; E2E for offline (Server + WASM), user pause while
+      offline, drop (Server + WASM), accept rejection, offline during last parts, two quick drops;
+      full suite green twice (26 + 1 skipped)
+- [x] README, design.md, roadmap.md, CHANGELOG (0.3.0 unreleased), version 0.3.0
+- [ ] Commit (local), Sjoerd pushes; tag v0.3.0 only after his go-ahead
+
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS
   (S3-compatible, MinIO-style) in docker-compose. Code is provider-agnostic.

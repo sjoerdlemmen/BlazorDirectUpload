@@ -12,15 +12,18 @@ multipart URLs. The bytes never pass through your .NET server and never enter We
 - **Pause and resume**, and (opt-in) **resume after a page reload**: pick the same file again and only
   the missing parts are sent
 - Live **speed and time remaining** on every progress update
+- **Pauses by itself while the browser is offline** and continues when the connection is back,
+  instead of burning its retries
+- Optional **drop zone** (`<DirectUploadDropZone>`): drag and drop or click to choose, unstyled
 - Targets **.NET 8 and .NET 10** (net8.0 and net10.0 builds in both packages)
 - The full end-to-end suite passes against Cloudflare R2 as well as a local S3-compatible server
 - Stateless, tamper-proof server: an HMAC-signed upload token binds key, upload id, user and size
-- No UI opinion: a bare `<input type="file">` you style yourself
+- No UI opinion: a bare `<input type="file">` or an unstyled drop zone you style yourself
 
 | Package | Use in |
 |---|---|
 | `DirectUpload.Server` | ASP.NET Core host: maps the `start` / `part-urls` / `parts` / `complete` / `abort` endpoints |
-| `DirectUpload.Blazor` | Blazor components (server and WebAssembly project): JS module, `DirectUploader`, `<DirectUploadInput>` |
+| `DirectUpload.Blazor` | Blazor components (server and WebAssembly project): JS module, `DirectUploader`, `<DirectUploadInput>`, `<DirectUploadDropZone>` |
 
 ## How it works
 
@@ -124,6 +127,31 @@ builder.Services.AddDirectUploadClient();
 Prefer code over the component? Inject `DirectUploader` and call
 `StartAsync(elementReference, fileIndex, options)` on any `<input type="file">`.
 
+### Drop zone
+
+`<DirectUploadDropZone>` takes the same parameters as `<DirectUploadInput>` and wraps a visually
+hidden file input in a `<label>`, so files can be dropped on it or chosen with a click (or the
+keyboard). It ships no styles: style the zone through its attributes, `[data-dragover]` while files
+are dragged over it and `:focus-within` for keyboard focus.
+
+```razor
+<DirectUploadDropZone class="dropzone" AutoStart="true" OnUploadStarted="Track"
+                      InputAttributes="_inputAttributes" OnFilesRejected="ShowRejected">
+    Drop images here or click to choose
+</DirectUploadDropZone>
+
+@code {
+    private readonly Dictionary<string, object> _inputAttributes = new() { ["accept"] = "image/*", ["multiple"] = true };
+
+    private void ShowRejected(IReadOnlyList<SelectedFile> files) =>
+        _message = $"Not uploaded: {string.Join(", ", files.Select(f => f.Name))}";
+}
+```
+
+Dropped files are checked against the input's `accept` and `multiple`, the way the file picker would;
+folders and files that do not fit are passed to `OnFilesRejected`. That check is a convenience, not
+security: the server's key policy (`AllowedContentTypes`, `IUploadKeyPolicy`) decides what is stored.
+
 Do **not** use Blazor's `InputFile` (or suite upload components) for this: they marshal bytes into .NET.
 
 ### Pause, resume and resume after a reload
@@ -131,6 +159,15 @@ Do **not** use Blazor's `InputFile` (or suite upload components) for this: they 
 `PauseAsync()` stops sending bytes; parts already stored stay in storage, parts in flight are sent
 again on `ResumeAsync()`. The status is `UploadStatus.Paused` meanwhile, and `CancelAsync()` still
 works.
+
+When the browser goes offline while parts are being sent, uploads pause by themselves
+(`PauseWhileOffline`, on by default) and continue when it is back online, so a flaky connection does not use up `MaxAttempts`. The handle then
+shows `UploadStatus.Paused` with `PauseReason == UploadPauseReason.Offline`; `PauseAsync()` turns that
+into an ordinary pause that stays until `ResumeAsync()`. This follows the browser's online/offline
+signal: a network that is up but cannot reach storage still counts attempts, and the single `start`
+and `complete` requests fail when offline. On Blazor Server the circuit is offline too, so the page
+shows the pause only once it reconnects; the upload itself pauses and continues in the browser
+regardless, and its final result is delivered once the circuit is back.
 
 A reload, a closed tab or a crashed browser normally loses the upload. Turn on `Resumable` and the
 upload continues where it stopped when the user picks **the same file** again (same name, size and
@@ -292,6 +329,7 @@ builder.Services.AddDirectUpload(o => { /* ... */ });
 | `Headers` | none | extra headers for the endpoint calls (not sent to storage) |
 | `Resumable` | false | continue an interrupted upload when the same file is picked again |
 | `ResumeScope` | none | separates resumable uploads, e.g. per user or target folder |
+| `PauseWhileOffline` | true | pause while the browser is offline instead of spending retries; continue when it is back |
 
 ## Running the sample and the tests
 
@@ -302,7 +340,7 @@ dotnet run --project samples/SampleApp/SampleApp
 
 dotnet test tests/DirectUpload.Server.Tests
 pwsh tests/DirectUpload.E2E/bin/Debug/net10.0/playwright.ps1 install chromium
-dotnet test tests/DirectUpload.E2E        # Playwright: render modes, cancel, pause, resume after reload, 403 refresh, failures
+dotnet test tests/DirectUpload.E2E        # Playwright: render modes, cancel, pause, offline, drop zone, resume after reload, 403 refresh, failures
 DIRECTUPLOAD_LARGE_FILE_GB=3 dotnet test tests/DirectUpload.E2E --filter Large_file
 ```
 
@@ -324,8 +362,8 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: full build and test
 
 ## Limitations
 
-See [docs/roadmap.md](docs/roadmap.md): no Azure Blob Storage, no drag-and-drop or ready-made UI, no
-per-part checksums, and a resumed upload trusts that a file with the same name, size and
+See [docs/roadmap.md](docs/roadmap.md): no Azure Blob Storage, no thumbnails or ready-made UI themes,
+no per-part checksums, and a resumed upload trusts that a file with the same name, size and
 last-modified time has the same content (the final size check still applies).
 
 Changes per version: [CHANGELOG.md](CHANGELOG.md).

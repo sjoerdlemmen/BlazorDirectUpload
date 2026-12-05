@@ -4,9 +4,11 @@
 
 <p class="mode" data-testid="render-mode">Running interactively on: <strong>@(RendererInfo.Name)</strong></p>
 
-<DirectUploadInput multiple data-testid="file-input" AutoStart="true"
-                   disabled="@(!RendererInfo.IsInteractive)"
-                   OnUploadStarted="Track" OnError="ShowError" />
+<DirectUploadDropZone class="@(RendererInfo.IsInteractive ? "dropzone" : "dropzone disabled")" data-testid="dropzone"
+                      AutoStart="true" InputAttributes="InputAttributes"
+                      OnUploadStarted="Track" OnError="ShowError" OnFilesRejected="ShowRejected">
+    Drop files here or click to choose
+</DirectUploadDropZone>
 
 @if (_startError is not null)
 {
@@ -33,7 +35,7 @@
 <ul class="uploads">
     @foreach (var upload in _uploads)
     {
-        <li data-testid="upload" data-file="@upload.File.Name" data-status="@upload.Status">
+        <li data-testid="upload" data-file="@upload.File.Name" data-status="@upload.Status" data-pause-reason="@upload.PauseReason">
             <div class="name">@upload.File.Name <span class="size">(@FormatSize(upload.File.Size))</span></div>
             <progress max="1" value="@upload.Progress.Fraction.ToString(System.Globalization.CultureInfo.InvariantCulture)"></progress>
             <span data-testid="percent">@((upload.Progress.Fraction * 100).ToString("0"))%</span>
@@ -42,9 +44,13 @@
             {
                 <span class="speed" data-testid="speed">@FormatSize((long)upload.Progress.BytesPerSecond)/s@(FormatEta(upload.Progress.EstimatedTimeRemaining))</span>
             }
-            @if (upload.Status == UploadStatus.Running)
+            @if (upload.Status == UploadStatus.Running || upload.PauseReason == UploadPauseReason.Offline)
             {
                 <button data-testid="pause" @onclick="upload.PauseAsync">Pause</button>
+            }
+            @if (upload.PauseReason == UploadPauseReason.Offline)
+            {
+                <span class="offline" data-testid="offline">Offline, continues when the connection is back</span>
             }
             @if (upload.Status == UploadStatus.Paused)
             {
@@ -122,6 +128,16 @@
     }
 
     private void ShowError(Exception ex) => _startError = ex.Message;
+
+    private void ShowRejected(IReadOnlyList<SelectedFile> files) =>
+        _startError = $"Not uploaded: {string.Join(", ", files.Select(f => f.Name))}.";
+
+    private Dictionary<string, object> InputAttributes => new()
+    {
+        ["multiple"] = true,
+        ["data-testid"] = "file-input",
+        ["disabled"] = !RendererInfo.IsInteractive,
+    };
 
     private static string FormatSize(long bytes) => bytes switch
     {

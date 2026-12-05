@@ -7,19 +7,158 @@
 // Resume after a page reload (opt-in, config.resumable): the upload token is kept in
 // localStorage (one key per upload) together with a fingerprint of the file. When the same file is picked again, the
 // server lists the parts already in storage ("parts") and only the missing ones are sent.
+//
+// Offline (config.pauseWhileOffline, default on): when the browser reports it went offline, or a
+// transfer fails while it is offline, the upload pauses itself instead of spending its retries,
+// and continues when the browser is back online. A pause by the app is never lifted automatically.
+//
+// Callbacks into .NET are never awaited by the upload itself: on Blazor Server a call made while the
+// circuit is disconnected is lost and never settles (see notify and deliver).
 
 const uploads = new Map();
 const STORE_PREFIX = "directUpload:resume:v1:";
 const LOCK_PREFIX = "directUpload:";
 const SPEED_WINDOW_MS = 5000;
 const HEARTBEAT_MS = 1000;
+const RESEND_STATE_MS = 5000; // progress (with the pause state) is repeated this often even when unchanged
+const FINAL_CALLBACK_RETRY_MS = 5000;
+const FINAL_CALLBACK_GIVE_UP_MS = 5 * 60_000;
+const KEPT_SELECTIONS = 8;
 
 export function getFiles(input) {
-  return Array.from(input?.files ?? [], (f) => ({ name: f.name, size: f.size, contentType: f.type || "" }));
+  return Array.from(input?.files ?? [], describe);
 }
 
-export function start(id, input, fileIndex, config, dotnetRef) {
-  const file = input?.files?.[fileIndex];
+// A selection is a snapshot of input.files, taken by the input's own "change" listener the moment the
+// files change. .NET's change handler runs later (on Blazor Server a round trip later), possibly after
+// the next drop already replaced input.files; it takes the snapshots in order, one per change event.
+// Starting from a snapshot also keeps a loop that starts every file correct while new files arrive.
+const selections = new WeakMap(); // input -> Map(token -> File[])
+const unclaimed = new WeakMap(); // input -> File[][] (snapshots not yet taken by selectFiles)
+let lastSelection = 0;
+
+export function trackSelections(input) {
+  if (!input || unclaimed.has(input)) return;
+  unclaimed.set(input, []);
+  input.addEventListener("change", () => {
+    const queue = unclaimed.get(input);
+    queue.push(Array.from(input.files ?? []));
+    while (queue.length > KEPT_SELECTIONS) queue.shift();
+  });
+}
+
+export function selectFiles(input) {
+  const files = unclaimed.get(input)?.shift() ?? Array.from(input?.files ?? []);
+  const token = ++lastSelection;
+  let kept = selections.get(input);
+  if (!kept) selections.set(input, (kept = new Map()));
+  kept.set(token, files);
+  while (kept.size > KEPT_SELECTIONS) kept.delete(kept.keys().next().value);
+  return { token, files: files.map(describe) };
+}
+
+function describe(file) {
+  return { name: file.name, size: file.size, contentType: file.type || "" };
+}
+
+// ---- drop zone --------------------------------------------------------------------------
+
+const dropZones = new WeakSet();
+
+/**
+ * Makes `zone` accept dropped files for `input`: the dropped files that pass the input's `accept` and
+ * `multiple` become the input's files and a "change" event follows, exactly as if they were picked.
+ * Files that do not pass (and folders) are reported to `dotnetRef.NotifyFilesRejected`. While files are
+ * dragged over the zone it carries a `data-dragover` attribute; nothing else is styled.
+ */
+export function attachDropZone(zone, input, dotnetRef) {
+  if (!zone || !input || dropZones.has(zone)) return;
+  dropZones.add(zone);
+  let depth = 0; // dragenter/dragleave also fire when moving between child elements
+  const carriesFiles = (e) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+  const reset = () => {
+    depth = 0;
+    zone.removeAttribute("data-dragover");
+  };
+
+  zone.addEventListener("dragenter", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault();
+    depth++;
+    if (!input.disabled) zone.setAttribute("data-dragover", "");
+  });
+  zone.addEventListener("dragover", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault(); // required for the drop event to fire
+    e.dataTransfer.dropEffect = input.disabled ? "none" : "copy";
+  });
+  zone.addEventListener("dragleave", (e) => {
+    if (!carriesFiles(e)) return;
+    if (--depth <= 0) reset();
+  });
+  zone.addEventListener("drop", (e) => {
+    if (!carriesFiles(e)) return;
+    e.preventDefault(); // otherwise the browser opens the file
+    reset();
+    if (input.disabled) return;
+
+    const dropped = droppedFiles(e.dataTransfer);
+    const accepted = [];
+    const rejected = [];
+    for (const { file, isDirectory } of dropped) {
+      const fits = !isDirectory && matchesAccept(file, input.accept) && (input.multiple || accepted.length === 0);
+      (fits ? accepted : rejected).push(file);
+    }
+    if (rejected.length > 0) {
+      dotnetRef?.invokeMethodAsync("NotifyFilesRejected", rejected.map(describe)).catch((err) =>
+        console.warn("DirectUpload: NotifyFilesRejected callback failed", err)
+      );
+    }
+    if (accepted.length === 0) return;
+
+    const transfer = new DataTransfer();
+    for (const file of accepted) transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function droppedFiles(dataTransfer) {
+  const files = Array.from(dataTransfer?.files ?? []);
+  // dataTransfer.files lists a dropped folder as a File that cannot be read; the items say what it is.
+  const entries = Array.from(dataTransfer?.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.webkitGetAsEntry?.() ?? null);
+  const aligned = entries.length === files.length;
+  return files.map((file, i) => ({
+    file,
+    // Without matching items, fall back to what a folder looks like: no type and a block-sized "size".
+    isDirectory: aligned ? !!entries[i]?.isDirectory : file.type === "" && file.size % 4096 === 0,
+  }));
+}
+
+/**
+ * The rules of the `accept` attribute: ".ext", "type/*" or an exact media type. Invalid tokens are
+ * ignored, and without a valid token everything is accepted, as the file picker does.
+ */
+function matchesAccept(file, accept) {
+  const tokens = (accept ?? "")
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter((t) => t.startsWith(".") || t.includes("/"));
+  if (tokens.length === 0) return true;
+  const name = file.name.toLowerCase();
+  const type = (file.type || "").toLowerCase();
+  return tokens.some((t) =>
+    t.startsWith(".") ? name.endsWith(t) : t.endsWith("/*") ? type.startsWith(t.slice(0, -1)) : type === t
+  );
+}
+
+export function start(id, input, fileIndex, config, dotnetRef, selection) {
+  const files = selection ? selections.get(input)?.get(selection) : input?.files;
+  if (!files) throw new Error("The selected files are no longer available; pick them again.");
+  const file = files[fileIndex];
   if (!file) throw new Error(`No file selected at index ${fileIndex}.`);
   if (uploads.has(id)) throw new Error(`Upload ${id} is already running.`);
 
@@ -34,6 +173,7 @@ export function start(id, input, fileIndex, config, dotnetRef) {
     cancelled: false,
     fatal: null,
     paused: false,
+    pauseReason: null, // "user" | "offline" while paused
     resumeWaiter: null,
     phase: "starting", // starting | transfer | completing
     token: null,
@@ -43,6 +183,7 @@ export function start(id, input, fileIndex, config, dotnetRef) {
     releaseLock: null,
   };
   uploads.set(id, state);
+  watchNetwork();
 
   run(state).finally(() => {
     uploads.delete(id);
@@ -60,19 +201,37 @@ export function cancel(id) {
   return true;
 }
 
-/** Stops sending bytes but keeps the multipart upload and every finished part. */
+/**
+ * Stops sending bytes but keeps the multipart upload and every finished part. Pausing an upload that
+ * paused itself while offline makes it the app's pause: it then stays paused when the network returns.
+ */
 export function pause(id) {
   const state = uploads.get(id);
-  if (!state || state.cancelled || state.fatal || state.paused || state.phase === "completing") return false;
-  state.paused = true;
-  if (state.phase === "transfer") stopTransfers(state);
-  return true;
+  if (!state) return false;
+  if (state.paused && state.pauseReason === "offline" && !state.cancelled && !state.fatal) {
+    state.pauseReason = "user";
+    return true;
+  }
+  return holdUpload(state, "user");
 }
 
 export function resume(id) {
   const state = uploads.get(id);
-  if (!state || !state.paused || state.cancelled) return false;
+  return !!state && continueUpload(state);
+}
+
+function holdUpload(state, reason) {
+  if (state.cancelled || state.fatal || state.paused || state.phase === "completing") return false;
+  state.paused = true;
+  state.pauseReason = reason;
+  if (state.phase === "transfer") stopTransfers(state);
+  return true;
+}
+
+function continueUpload(state) {
+  if (!state.paused || state.cancelled) return false;
   state.paused = false;
+  state.pauseReason = null;
   // Only pause aborts during the transfer phase; a pause before it left the controller (and any
   // start/parts fetch tied to it) alive, and replacing it would make that fetch uncancellable.
   if (state.controller.signal.aborted) state.controller = new AbortController();
@@ -80,6 +239,42 @@ export function resume(id) {
   state.resumeWaiter = null;
   waiter?.resolve();
   return true;
+}
+
+// ---- offline ----------------------------------------------------------------------------
+
+let watchingNetwork = false;
+
+function watchNetwork() {
+  if (watchingNetwork) return;
+  watchingNetwork = true;
+  window.addEventListener("offline", () => {
+    for (const state of uploads.values()) pauseForOffline(state);
+  });
+  window.addEventListener("online", () => {
+    for (const state of uploads.values()) {
+      if (state.paused && state.pauseReason === "offline") continueUpload(state);
+    }
+  });
+}
+
+/**
+ * Pauses the upload because the network is gone. Only during the transfer phase: start, parts and
+ * complete are single requests that fail plainly when offline. .NET learns the pause state from the
+ * progress callback, which also repairs it after a lost callback.
+ */
+function pauseForOffline(state) {
+  return state.phase === "transfer" && !!state.config.pauseWhileOffline && holdUpload(state, "offline");
+}
+
+/**
+ * A request of the transfer phase failed at the network level. While the browser says it is offline
+ * that is no reason to spend retries: pause (if not paused already) and let "online" continue.
+ */
+function offlineDuringTransfer(state) {
+  if (state.phase !== "transfer" || !state.config?.pauseWhileOffline || navigator.onLine !== false) return false;
+  pauseForOffline(state);
+  return !!state.paused;
 }
 
 /** Interrupted resumable uploads for this endpoint and scope that no tab is working on. */
@@ -131,15 +326,15 @@ async function run(state) {
     const abortError = state.token ? await abortOnServer(state) : null;
     forget(state);
     if (state.cancelled) {
-      await notify(state, "OnCancelled", abortError);
+      deliver(state, "OnCancelled", abortError);
     } else {
       const message = state.fatal?.message ?? err?.message ?? String(err);
-      await notify(state, "OnFailed", message, abortError);
+      deliver(state, "OnFailed", message, abortError);
     }
     return;
   }
   forget(state);
-  await notify(state, "OnCompleted", result);
+  deliver(state, "OnCompleted", result);
 }
 
 async function upload(state) {
@@ -159,11 +354,11 @@ async function upload(state) {
 
   state.phase = "transfer";
   try {
-    await progress.flush(); // a resumed upload starts at the bytes already in storage
+    progress.flush(); // a resumed upload starts at the bytes already in storage
     for (;;) {
       if (state.paused) {
         progress.pause();
-        await progress.flush();
+        progress.flush(); // tells .NET why it is paused; not awaited, see notify()
         await waitForResume(state);
         progress.resume();
       }
@@ -194,7 +389,7 @@ async function upload(state) {
     // Belt and braces: never complete with a missing part.
     throw new Error(`Only ${state.done.size} of ${partCount} parts were uploaded.`);
   }
-  await progress.flush();
+  progress.flush(); // not awaited: see notify()
 
   const parts = [...state.done].map(([partNumber, p]) => ({ partNumber, eTag: p.eTag }));
   parts.sort((a, b) => a.partNumber - b.partNumber);
@@ -321,6 +516,7 @@ async function uploadPart(state, urls, partNumber, blob, onProgress) {
       response = await put(state, url, blob, onProgress);
     } catch (err) {
       if (err?.name === "AbortError") throw err;
+      if (offlineDuringTransfer(state)) throw stopped(); // sent again, with fresh attempts, once online
       lastError = err; // network error: retry with backoff
     }
 
@@ -408,6 +604,8 @@ class ProgressReporter {
     this.read = read;
     this.last = -1;
     this.lastRate = -1;
+    this.lastReason = undefined;
+    this.lastSent = 0;
     this.timer = null;
     this.interval = state.config.progressIntervalMs;
     this.samples = [];
@@ -425,13 +623,19 @@ class ProgressReporter {
     }, this.interval);
   }
 
-  async flush() {
+  flush() {
     const value = Math.min(this.read(), this.total);
     const rate = this.paused ? 0 : this.rate(value);
-    if (value === this.last && rate === this.lastRate) return;
+    const reason = this.state.paused ? this.state.pauseReason : null;
+    const now = performance.now();
+    // Repeated now and then even when nothing changed, so a callback lost while a Blazor Server
+    // circuit reconnected cannot leave .NET with a stale pause state.
+    if (value === this.last && rate === this.lastRate && reason === this.lastReason && now - this.lastSent < RESEND_STATE_MS) return;
     this.last = value;
     this.lastRate = rate;
-    await notify(this.state, "OnProgress", value, this.total, rate);
+    this.lastReason = reason;
+    this.lastSent = now;
+    notify(this.state, "OnProgress", value, this.total, rate, reason);
   }
 
   /** Bytes per second over the last few seconds; 0 until there is a second of data. */
@@ -476,7 +680,9 @@ async function api(ctx, action, body) {
         signal: action === "abort" ? undefined : ctx.controller.signal,
       });
     } catch (err) {
-      if (err?.name === "AbortError" || attempt >= attempts) throw err;
+      if (err?.name === "AbortError") throw err;
+      if (offlineDuringTransfer(ctx)) throw stopped(); // part-urls while offline: wait for the network
+      if (attempt >= attempts) throw err;
       await delay(ctx, 500 * 2 ** (attempt - 1));
       continue;
     }
@@ -510,6 +716,7 @@ async function abortOnServer(state) {
 function waitForResume(state) {
   return new Promise((resolve, reject) => {
     if (state.cancelled) return reject(stopped());
+    if (!state.paused) return resolve(); // resumed before we got here
     state.resumeWaiter = { resolve, reject };
   });
 }
@@ -551,12 +758,38 @@ function delay(ctx, ms) {
   });
 }
 
+/**
+ * Fire and forget: never await this in the upload's control flow. On Blazor Server a call made while
+ * the circuit is disconnected (offline, reconnecting) is dropped and its promise never settles.
+ */
 async function notify(state, method, ...args) {
   try {
     await state.dotnetRef.invokeMethodAsync(method, ...args);
   } catch (err) {
     // The component or circuit may be gone; the upload itself is unaffected.
     console.warn(`DirectUpload: ${method} callback failed`, err);
+  }
+}
+
+/**
+ * The final callback (completed, failed, cancelled): sent again until .NET answers, because a call
+ * dropped while a Blazor Server circuit reconnects would leave UploadHandle.Completion waiting forever.
+ * The .NET side ignores repeats.
+ */
+async function deliver(state, method, ...args) {
+  const giveUpAt = Date.now() + FINAL_CALLBACK_GIVE_UP_MS;
+  for (;;) {
+    const answered = state.dotnetRef.invokeMethodAsync(method, ...args).then(
+      () => true,
+      (err) => {
+        // An answer all the same (the handle is gone, the runtime is disposed): repeating cannot help.
+        console.warn(`DirectUpload: ${method} callback failed`, err);
+        return true;
+      }
+    );
+    const timedOut = new Promise((resolve) => setTimeout(() => resolve(false), FINAL_CALLBACK_RETRY_MS));
+    if ((await Promise.race([answered, timedOut])) || Date.now() >= giveUpAt) return;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
 

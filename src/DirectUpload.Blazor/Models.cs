@@ -34,8 +34,23 @@ public enum UploadStatus
     Failed,
     /// <summary>Cancelled by the app; the multipart upload was aborted.</summary>
     Cancelled,
-    /// <summary>Paused by the app: finished parts stay in storage, call <see cref="UploadHandle.ResumeAsync"/> to continue.</summary>
+    /// <summary>
+    /// Paused, by the app or because the browser is offline (see <see cref="UploadHandle.PauseReason"/>):
+    /// finished parts stay in storage. Call <see cref="UploadHandle.ResumeAsync"/> to continue.
+    /// </summary>
     Paused,
+}
+
+/// <summary>Why an upload is <see cref="UploadStatus.Paused"/>.</summary>
+public enum UploadPauseReason
+{
+    /// <summary>The app called <see cref="UploadHandle.PauseAsync"/>; only <see cref="UploadHandle.ResumeAsync"/> continues it.</summary>
+    User,
+    /// <summary>
+    /// The browser went offline (<see cref="DirectUploadClientOptions.PauseWhileOffline"/>). The upload
+    /// continues by itself when the browser is back online.
+    /// </summary>
+    Offline,
 }
 
 /// <summary>

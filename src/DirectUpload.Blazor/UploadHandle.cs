@@ -49,48 +49,73 @@ public sealed class UploadHandle : IDisposable
     /// <summary>Raised (throttled) while bytes are sent.</summary>
     public event Action<UploadProgress>? ProgressChanged;
 
-    /// <summary>Raised on every status change: pause, resume, and once when the upload completes, fails or is cancelled.</summary>
+    /// <summary>
+    /// Raised on every status change: pause (also when the browser goes offline), resume, a change of
+    /// <see cref="PauseReason"/>, and once when the upload completes, fails or is cancelled.
+    /// </summary>
     public event Action<UploadStatus>? StatusChanged;
 
     /// <summary>Whether the upload is still going (running or paused).</summary>
     public bool IsActive => Status is UploadStatus.Running or UploadStatus.Paused;
+
+    /// <summary>Why the upload is paused; null unless <see cref="Status"/> is <see cref="UploadStatus.Paused"/>.</summary>
+    public UploadPauseReason? PauseReason { get; private set; }
 
     /// <summary>Stops all transfers and aborts the multipart upload on the server. No-op when already finished.</summary>
     public Task CancelAsync() => IsActive ? _invoke("cancel", Id) : Task.CompletedTask;
 
     /// <summary>
     /// Stops sending bytes. Parts already stored are kept; parts in flight are sent again on resume.
-    /// Returns false when the upload is not running or is already being completed.
+    /// An upload paused because the browser is offline becomes the app's pause: it no longer continues
+    /// by itself. Returns false when the upload is not running (or offline-paused) or is already being completed.
     /// </summary>
     public async Task<bool> PauseAsync()
     {
-        if (Status != UploadStatus.Running || !await _invoke("pause", Id) || Status != UploadStatus.Running)
+        if (!CanPause || !await _invoke("pause", Id) || !IsActive)
             return false;
         Progress = Progress with { BytesPerSecond = 0 };
-        SetStatus(UploadStatus.Paused);
+        SetStatus(UploadStatus.Paused, UploadPauseReason.User);
         return true;
     }
 
-    /// <summary>Continues a paused upload. Returns false when it is not paused.</summary>
+    /// <summary>Continues a paused upload, also one paused because the browser is offline. Returns false when it is not paused.</summary>
     public async Task<bool> ResumeAsync()
     {
-        if (Status != UploadStatus.Paused || !await _invoke("resume", Id) || Status != UploadStatus.Paused)
+        if (Status != UploadStatus.Paused || !await _invoke("resume", Id) || !IsActive)
             return false;
-        SetStatus(UploadStatus.Running);
+        SetStatus(UploadStatus.Running, null);
         return true;
     }
+
+    private bool CanPause =>
+        Status == UploadStatus.Running || (Status == UploadStatus.Paused && PauseReason == UploadPauseReason.Offline);
 
     internal DotNetObjectReference<UploadHandle> Reference => _reference ??= DotNetObjectReference.Create(this);
 
     /// <summary>Called from JavaScript.</summary>
+    /// <param name="bytesUploaded">Bytes stored or in flight.</param>
+    /// <param name="totalBytes">File size.</param>
+    /// <param name="bytesPerSecond">Current speed.</param>
+    /// <param name="pauseReason"><c>null</c> while running, else <c>user</c> or <c>offline</c>.</param>
+    /// <remarks>
+    /// The browser is the source of truth for whether the upload is paused: this callback carries that
+    /// state and is repeated every few seconds, so a callback lost while a Blazor Server circuit
+    /// reconnected (going offline drops it) cannot leave the handle in the wrong state.
+    /// </remarks>
     [JSInvokable]
-    public void OnProgress(long bytesUploaded, long totalBytes, double bytesPerSecond)
+    public void OnProgress(long bytesUploaded, long totalBytes, double bytesPerSecond, string? pauseReason)
     {
         if (!IsActive) return;
-        Progress = new UploadProgress(bytesUploaded, totalBytes)
+        UploadPauseReason? reason = pauseReason switch
         {
-            BytesPerSecond = Status == UploadStatus.Paused ? 0 : bytesPerSecond,
+            "offline" => UploadPauseReason.Offline,
+            "user" => UploadPauseReason.User,
+            _ => null,
         };
+        Progress = new UploadProgress(bytesUploaded, totalBytes) { BytesPerSecond = reason is null ? bytesPerSecond : 0 };
+        var status = reason is null ? UploadStatus.Running : UploadStatus.Paused;
+        if (status != Status || reason != PauseReason)
+            SetStatus(status, reason);
         ProgressChanged?.Invoke(Progress);
     }
 
@@ -124,14 +149,15 @@ public sealed class UploadHandle : IDisposable
 
     private void Finish(UploadStatus status, Action complete)
     {
-        SetStatus(status);
+        SetStatus(status, null);
         complete();
         Dispose();
     }
 
-    private void SetStatus(UploadStatus status)
+    private void SetStatus(UploadStatus status, UploadPauseReason? pauseReason)
     {
         Status = status;
+        PauseReason = pauseReason;
         StatusChanged?.Invoke(status);
     }
 

@@ -320,6 +320,167 @@ public sealed partial class UploadTests(SampleAppFixture app) : IAsyncLifetime
         Assert.Equal(0, await ResumeRecordCountAsync());
     }
 
+    [Theory]
+    [InlineData("server", "Server")]
+    [InlineData("wasm", "WebAssembly")]
+    public async Task Going_offline_pauses_the_upload_and_it_continues_when_back_online(string path, string expectedRenderer)
+    {
+        var file = CreateFile("offline.bin", 40 * MiB); // 8 parts
+        await SlowDownStorageAsync();
+        await OpenAsync(path, expectedRenderer);
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("offline.bin");
+        await WaitUntilAsync(() => _partsStored.Count >= 2, "two parts stored");
+        await _context.SetOfflineAsync(true);
+
+        if (expectedRenderer == "WebAssembly")
+        {
+            await Expect(upload).ToHaveAttributeAsync("data-status", "Paused");
+            await Expect(upload).ToHaveAttributeAsync("data-pause-reason", "Offline");
+            await Expect(upload.GetByTestId("offline")).ToBeVisibleAsync();
+        }
+        // On Blazor Server the circuit is offline as well, so the page cannot show the pause; the
+        // upload in the browser pauses all the same.
+        await Task.Delay(1000); // let the in-flight parts unwind
+        var putsWhileOffline = _partPuts.Count;
+        await Task.Delay(3000);
+        Assert.Equal(putsWhileOffline, _partPuts.Count); // no retries are spent while offline
+
+        await _context.SetOfflineAsync(false);
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 90_000 });
+        Assert.Single(_apiCalls, c => c.StartsWith("start"));
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, await upload.GetByTestId("result-key").InnerTextAsync());
+        Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
+    }
+
+    [Fact]
+    public async Task Going_offline_during_the_last_parts_on_blazor_server_still_completes()
+    {
+        var file = CreateFile("offline-last.bin", 12 * MiB); // 3 parts, all in flight at once
+        await SlowDownStorageAsync();
+        await OpenAsync("server", "Server");
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("offline-last.bin");
+        await WaitUntilAsync(() => _partPuts.Count >= 3, "all parts in flight");
+        await _context.SetOfflineAsync(true);
+        await Task.Delay(1500);
+        await _context.SetOfflineAsync(false); // back before the circuit has reconnected
+
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 90_000 });
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, await upload.GetByTestId("result-key").InnerTextAsync());
+        Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
+    }
+
+    [Fact]
+    public async Task Pausing_an_offline_upload_keeps_it_paused_when_back_online()
+    {
+        var file = CreateFile("offline-hold.bin", 30 * MiB);
+        await SlowDownStorageAsync();
+        await OpenAsync("wasm", "WebAssembly");
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("offline-hold.bin");
+        await WaitUntilAsync(() => _partPuts.Count >= 2, "parts in flight");
+        await _context.SetOfflineAsync(true);
+        await Expect(upload).ToHaveAttributeAsync("data-pause-reason", "Offline");
+
+        await upload.GetByTestId("pause").ClickAsync();
+        await Expect(upload).ToHaveAttributeAsync("data-pause-reason", "User");
+        await _context.SetOfflineAsync(false);
+        var putsAtOnline = _partPuts.Count;
+        await Task.Delay(2500);
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Paused");
+        Assert.Equal(putsAtOnline, _partPuts.Count);
+
+        await upload.GetByTestId("resume").ClickAsync();
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 60_000 });
+    }
+
+    [Theory]
+    [InlineData("server", "Server")]
+    [InlineData("wasm", "WebAssembly")]
+    public async Task Dropped_file_uploads(string path, string expectedRenderer)
+    {
+        const int size = 7 * (int)MiB; // 2 parts
+        await OpenAsync(path, expectedRenderer);
+        var zone = _page.GetByTestId("dropzone");
+        var files = await DataTransferAsync(("dropped.bin", size));
+
+        await zone.DispatchEventAsync("dragenter", new Dictionary<string, object> { ["dataTransfer"] = files });
+        await Expect(zone).ToHaveAttributeAsync("data-dragover", "");
+        await zone.DispatchEventAsync("drop", new Dictionary<string, object> { ["dataTransfer"] = files });
+        await Expect(zone).Not.ToHaveAttributeAsync("data-dragover", "");
+
+        var upload = Upload("dropped.bin");
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 60_000 });
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, await upload.GetByTestId("result-key").InnerTextAsync());
+        Assert.Equal(size, stored.ContentLength);
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(PatternBytes(size))), Sha256(stored.ResponseStream));
+    }
+
+    [Fact]
+    public async Task Dropped_files_that_do_not_match_accept_are_rejected()
+    {
+        await OpenAsync("server", "Server");
+        // The sample accepts everything; narrow it in the page (the drop zone reads accept at drop time).
+        await _page.GetByTestId("file-input").EvaluateAsync("input => input.accept = '.png,image/*'");
+        var files = await DataTransferAsync(("photo.png", 1024), ("notes.txt", 10));
+
+        await _page.GetByTestId("dropzone").DispatchEventAsync("drop", new Dictionary<string, object> { ["dataTransfer"] = files });
+
+        await Expect(_page.GetByTestId("start-error")).ToHaveTextAsync("Not uploaded: notes.txt.");
+        await Expect(Upload("photo.png")).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 30_000 });
+        await Expect(Upload("notes.txt")).ToHaveCountAsync(0);
+    }
+
+    [Fact]
+    public async Task Two_quick_drops_upload_every_file_once()
+    {
+        await OpenAsync("server", "Server");
+
+        // The second drop replaces the input's files before .NET (a round trip away) handles the first.
+        await _page.EvaluateAsync("""
+            () => {
+              const zone = document.querySelector("[data-testid=dropzone]");
+              const drop = (...names) => {
+                const transfer = new DataTransfer();
+                for (const name of names) transfer.items.add(new File([new Uint8Array(1024)], name));
+                zone.dispatchEvent(new DragEvent("drop", { dataTransfer: transfer, bubbles: true, cancelable: true }));
+              };
+              drop("a1.bin", "a2.bin", "a3.bin");
+              drop("b1.bin");
+            }
+            """);
+
+        foreach (var name in new[] { "a1.bin", "a2.bin", "a3.bin", "b1.bin" })
+            await Expect(Upload(name)).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 30_000 });
+        await Expect(_page.GetByTestId("upload")).ToHaveCountAsync(4);
+        Assert.Equal(4, _apiCalls.Count(c => c.StartsWith("start")));
+    }
+
+    /// <summary>A DataTransfer in the page holding files whose bytes follow <see cref="PatternBytes"/>.</summary>
+    private Task<IJSHandle> DataTransferAsync(params (string Name, int Size)[] files) =>
+        _page.EvaluateHandleAsync("""
+            files => {
+              const transfer = new DataTransfer();
+              for (const [name, size] of files) {
+                const bytes = new Uint8Array(size);
+                for (let i = 0; i < size; i++) bytes[i] = (i * 31 + 7) & 255;
+                transfer.items.add(new File([bytes], name));
+              }
+              return transfer;
+            }
+            """, files.Select(f => new object[] { f.Name, f.Size }).ToArray());
+
+    private static byte[] PatternBytes(int size)
+    {
+        var bytes = new byte[size];
+        for (var i = 0; i < size; i++) bytes[i] = (byte)((i * 31 + 7) & 255);
+        return bytes;
+    }
+
     /// <summary>Opt-in: set DIRECTUPLOAD_LARGE_FILE_GB (e.g. 3) to upload a file of that size.</summary>
     [SkippableLargeFileFact]
     public async Task Large_file_uploads()

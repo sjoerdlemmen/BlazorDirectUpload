@@ -101,6 +101,55 @@ multipart upload. Without Web Locks (insecure contexts) resume still works, sing
 Not verified on resume: that the bytes are the same as before. A changed file with the same name,
 size and mtime would produce a mixed object of the right size. Per-part checksums (roadmap) would close this.
 
+## Offline (v0.3)
+
+`pauseWhileOffline` (default on) makes the upload pause itself with `pauseReason = "offline"`:
+
+- on the window `offline` event, for every upload in the transfer phase (`start`, `parts` and
+  `complete` are single requests that simply fail when offline);
+- when a part PUT or a `part-urls` fetch fails at network level during the transfer phase while
+  `navigator.onLine === false`. The failed attempt is not counted: the part starts again, with fresh
+  attempts, after the pause.
+
+On `online` only uploads paused for `"offline"` continue. `pause(id)` on an offline-paused upload
+changes the reason to `"user"`, so it stays paused.
+
+**The browser owns the pause state.** `OnProgress` carries it as a fourth argument (`null`, `"user"`,
+`"offline"`) and .NET adopts it; the reporter repeats the callback every 5 s even when nothing changed.
+There are no separate pause/resume callbacks: on Blazor Server a JS-to-.NET call made while the circuit
+is disconnected is dropped without settling (`beginInvokeDotNetFromJS` does not handle the rejected
+`connection.send`), and going offline is exactly when that happens. A repeated state repairs itself.
+
+**Never await .NET in the upload's control flow.** Progress callbacks are fire and forget. The final
+callback (`OnCompleted` / `OnFailed` / `OnCancelled`) is sent again every 5 s until it is answered (for
+up to 5 minutes); the handle ignores repeats. `waitForResume` returns at once when the upload is no
+longer paused, so a resume that lands before the loop starts waiting is not lost (it used to hang the
+upload).
+
+Playwright's offline emulation keeps the Blazor Server WebSocket open, so the E2E cannot reproduce a
+dropped circuit; the points above rest on reading `blazor.web.js` (10.0.15).
+
+Not covered: a network that is up but cannot reach storage (`navigator.onLine` stays true); the
+`start` and `complete` calls are not retried and fail when offline.
+
+## Drop zone (v0.3)
+
+`<DirectUploadDropZone>` is a `<label>` around a visually hidden `<DirectUploadInput>`. JS
+(`attachDropZone`) turns a drop into the same thing as picking files: the accepted files are put on the
+input (`input.files = dataTransfer.files`) and a `change` event is dispatched, so the input's existing
+flow (`OnFilesSelected`, `AutoStart`, `StartUploadAsync`) runs unchanged. Files are checked against
+`accept` (`.ext`, `type/*`, exact type; invalid tokens ignored, as the picker does) and `multiple`;
+folders are detected through `DataTransferItem.webkitGetAsEntry()`. Rejected files go to .NET through
+`NotifyFilesRejected`. The drag state is a `data-dragover` attribute set in JS, so dragging causes no
+.NET round trips.
+
+**Selections are snapshots.** `DirectUploadInput` registers a `change` listener on its input
+(`trackSelections`) that copies `input.files` the moment it changes. Its .NET change handler runs later
+(on Blazor Server a round trip later), possibly after a second drop replaced the files; it takes the
+snapshots in order (`selectFiles`, one per change event) and starts every file from its snapshot
+(`start(..., selection)`). Without this, two quick drops uploaded the second set twice and the first
+not at all. `DirectUploader.StartAsync` on a plain input still reads `input.files` directly.
+
 ## Speed and time remaining (v0.2)
 
 JS computes bytes per second over a sliding 5 s window of progress samples (0 until a second of data,

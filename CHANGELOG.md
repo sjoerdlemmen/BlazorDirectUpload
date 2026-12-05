@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.3.0 (unreleased)
+
+### Added
+- **Pause while offline** (`DirectUploadClientOptions.PauseWhileOffline`, default on): when the browser
+  goes offline an upload pauses instead of spending its retry attempts, and continues when the browser
+  is back online. `UploadHandle.PauseReason` (`UploadPauseReason.User` / `Offline`) says why an upload
+  is paused.
+- **`<DirectUploadDropZone>`**: drop files on it or click to choose. Unstyled; `data-dragover` while
+  files are dragged over it. Dropped files are checked against `accept` and `multiple`; the rest goes to
+  `OnFilesRejected`.
+
+### Fixed
+- A resume that arrived just before the upload started waiting for it (for example while the pause was
+  still being reported to .NET over a slow Blazor Server circuit) left the upload paused for good.
+- Blazor Server: a callback into .NET made while the circuit was reconnecting was lost without an error.
+  The upload no longer waits on those callbacks, the pause state is repeated with the progress, and the
+  final result is sent again until .NET receives it, so `Completion` no longer hangs after a reconnect.
+- Files picked or dropped while an `AutoStart` loop was still starting the previous selection no longer
+  shift that loop (the new files uploaded twice, the old ones skipped).
+
+### Changed
+- `PauseAsync()` also works on an upload paused because the browser is offline; it then stays paused
+  until `ResumeAsync()`.
+
+### Upgrading
+- With `PauseWhileOffline` on, an upload that would have failed after its retries while the browser was
+  offline now shows `UploadStatus.Paused` until the connection is back. Set it to false for the old
+  behaviour. A pause UI keyed on `Status == Paused` now also shows for offline pauses; check
+  `PauseReason` to tell them apart.
+
 ## 0.2.0 (2026-12-05)
 
 ### Added
