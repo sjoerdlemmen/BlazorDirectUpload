@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>Server side of BlazorDirectUpload: minimal-API endpoints that orchestrate presigned S3 multipart uploads (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi) so large files go straight from the browser to object storage.</Description>

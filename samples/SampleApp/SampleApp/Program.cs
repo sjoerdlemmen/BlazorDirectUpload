@@ -34,8 +34,9 @@ builder.Services.AddDirectUpload(o =>
     o.PartSize = builder.Configuration.GetValue("DirectUpload:PartSizeMiB", 16) * PartSizing.MiB;
 });
 
-// 3. The Blazor client (also registered in SampleApp.Client for WebAssembly).
-builder.Services.AddDirectUploadClient();
+// 3. The Blazor client (also registered in SampleApp.Client for WebAssembly). Resumable: an upload
+//    interrupted by a reload continues when the same file is picked again.
+builder.Services.AddDirectUploadClient(o => o.Resumable = true);
 
 var app = builder.Build();
 

@@ -125,7 +125,7 @@ public class DirectUploadServiceTests
             .Returns(new GetObjectMetadataResponse { ContentLength = 12 * MiB });
 
         var result = await CreateService().CompleteAsync(
-            new CompleteUploadRequest { Token = started.Token, Parts = Parts(3).Reverse().ToArray() }, User("alice"), default);
+            new CompleteUploadRequest { Token = started.Token, Parts = Enumerable.Reverse(Parts(3)).ToArray() }, User("alice"), default);
 
         Assert.Equal(started.Key, result.Key);
         Assert.Equal(12 * MiB, result.Size);
@@ -203,6 +203,92 @@ public class DirectUploadServiceTests
         await CreateService().AbortAsync(new AbortUploadRequest { Token = started.Token }, User("alice"), default);
 
         await _lifecycle.Received(1).OnAbortedAsync(Arg.Any<UploadLifecycleContext>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Start_returns_the_token_expiry()
+    {
+        var started = await StartAsync();
+
+        Assert.Equal(_time.GetUtcNow().Add(_options.TokenLifetime).ToUnixTimeSeconds(), started.ExpiresAt);
+    }
+
+    [Fact]
+    public async Task List_parts_returns_only_parts_that_match_the_signed_plan()
+    {
+        var started = await StartAsync(); // 12 MiB: 5 + 5 + 2 MiB
+        _s3.ListPartsAsync(Arg.Any<ListPartsRequest>(), Arg.Any<CancellationToken>()).Returns(new ListPartsResponse
+        {
+            Parts =
+            [
+                new PartDetail { PartNumber = 3, ETag = "\"e3\"", Size = 2 * MiB },
+                new PartDetail { PartNumber = 1, ETag = "\"e1\"", Size = 5 * MiB },
+                new PartDetail { PartNumber = 2, ETag = "\"e2\"", Size = 4 * MiB }, // wrong size: upload again
+                new PartDetail { PartNumber = 4, ETag = "\"e4\"", Size = 5 * MiB }, // outside the plan
+            ],
+        });
+
+        var result = await CreateService().ListPartsAsync(new UploadedPartsRequest { Token = started.Token }, User("alice"), default);
+
+        Assert.Equal([1, 3], result.Parts.Select(p => p.PartNumber));
+        Assert.Equal(["e1", "e3"], result.Parts.Select(p => p.ETag));
+        Assert.Equal([5 * MiB, 2 * MiB], result.Parts.Select(p => p.Size));
+        await _s3.Received(1).ListPartsAsync(
+            Arg.Is<ListPartsRequest>(r => r.BucketName == "bucket" && r.Key == started.Key && r.UploadId == "upload-1"),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task List_parts_follows_pagination()
+    {
+        var started = await StartAsync(size: 100 * MiB); // 20 parts of 5 MiB
+        _s3.ListPartsAsync(Arg.Is<ListPartsRequest>(r => r.PartNumberMarker == null), Arg.Any<CancellationToken>())
+            .Returns(new ListPartsResponse { Parts = Detail(1, 10), IsTruncated = true, NextPartNumberMarker = 10 });
+        _s3.ListPartsAsync(Arg.Is<ListPartsRequest>(r => r.PartNumberMarker == "10"), Arg.Any<CancellationToken>())
+            .Returns(new ListPartsResponse { Parts = Detail(11, 20), IsTruncated = false });
+
+        var result = await CreateService().ListPartsAsync(new UploadedPartsRequest { Token = started.Token }, User("alice"), default);
+
+        Assert.Equal(Enumerable.Range(1, 20), result.Parts.Select(p => p.PartNumber));
+
+        static List<PartDetail> Detail(int from, int to) =>
+            Enumerable.Range(from, to - from + 1).Select(n => new PartDetail { PartNumber = n, ETag = $"e{n}", Size = 5 * MiB }).ToList();
+    }
+
+    [Fact]
+    public async Task List_parts_stops_when_storage_does_not_advance_the_marker()
+    {
+        var started = await StartAsync();
+        _s3.ListPartsAsync(Arg.Any<ListPartsRequest>(), Arg.Any<CancellationToken>())
+            .Returns(new ListPartsResponse { Parts = [], IsTruncated = true, NextPartNumberMarker = 0 });
+
+        var result = await CreateService().ListPartsAsync(new UploadedPartsRequest { Token = started.Token }, User("alice"), default);
+
+        Assert.Empty(result.Parts);
+        await _s3.Received(1).ListPartsAsync(Arg.Any<ListPartsRequest>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task List_parts_of_a_vanished_upload_is_404()
+    {
+        var started = await StartAsync();
+        _s3.ListPartsAsync(Arg.Any<ListPartsRequest>(), Arg.Any<CancellationToken>())
+            .Throws(new AmazonS3Exception("gone") { ErrorCode = "NoSuchUpload" });
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() =>
+            CreateService().ListPartsAsync(new UploadedPartsRequest { Token = started.Token }, User("alice"), default));
+        Assert.Equal(404, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task List_parts_for_another_user_is_forbidden()
+    {
+        var started = await StartAsync();
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() =>
+            CreateService().ListPartsAsync(new UploadedPartsRequest { Token = started.Token }, User("mallory"), default));
+        Assert.Equal(403, ex.StatusCode);
+        await _s3.DidNotReceiveWithAnyArgs().ListPartsAsync(default(ListPartsRequest)!, default);
     }
 }
 

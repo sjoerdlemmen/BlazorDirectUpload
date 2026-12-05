@@ -1,5 +1,6 @@
 @using DirectUpload.Blazor
 @implements IDisposable
+@inject DirectUploader Uploader
 
 <p class="mode" data-testid="render-mode">Running interactively on: <strong>@(RendererInfo.Name)</strong></p>
 
@@ -12,6 +13,23 @@
     <p class="error" data-testid="start-error">@_startError</p>
 }
 
+@if (_resumable.Count > 0)
+{
+    <section class="resumable">
+        <h2>Interrupted uploads</h2>
+        <p>Pick the same file again to continue where it stopped.</p>
+        <ul>
+            @foreach (var pending in _resumable)
+            {
+                <li data-testid="resumable" data-file="@pending.FileName">
+                    @pending.FileName <span class="size">(@FormatSize(pending.BytesUploaded) of @FormatSize(pending.Size) stored)</span>
+                    <button data-testid="discard" @onclick="() => DiscardAsync(pending)">Discard</button>
+                </li>
+            }
+        </ul>
+    </section>
+}
+
 <ul class="uploads">
     @foreach (var upload in _uploads)
     {
@@ -20,7 +38,19 @@
             <progress max="1" value="@upload.Progress.Fraction.ToString(System.Globalization.CultureInfo.InvariantCulture)"></progress>
             <span data-testid="percent">@((upload.Progress.Fraction * 100).ToString("0"))%</span>
             <span class="status" data-testid="status">@upload.Status</span>
+            @if (upload.Status == UploadStatus.Running && upload.Progress.BytesPerSecond > 0)
+            {
+                <span class="speed" data-testid="speed">@FormatSize((long)upload.Progress.BytesPerSecond)/s@(FormatEta(upload.Progress.EstimatedTimeRemaining))</span>
+            }
             @if (upload.Status == UploadStatus.Running)
+            {
+                <button data-testid="pause" @onclick="upload.PauseAsync">Pause</button>
+            }
+            @if (upload.Status == UploadStatus.Paused)
+            {
+                <button data-testid="resume" @onclick="upload.ResumeAsync">Resume</button>
+            }
+            @if (upload.IsActive)
             {
                 <button data-testid="cancel" @onclick="upload.CancelAsync">Cancel</button>
             }
@@ -39,13 +69,23 @@
 @code {
     private readonly List<UploadHandle> _uploads = [];
     private readonly Dictionary<UploadHandle, UploadResult> _results = [];
+    private IReadOnlyList<ResumableUpload> _resumable = [];
     private string? _startError;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (firstRender && RendererInfo.IsInteractive)
+            await RefreshResumableAsync();
+    }
 
     private void Track(UploadHandle upload)
     {
         _startError = null;
         _uploads.Insert(0, upload);
+        // The picked file may be continuing one of the interrupted uploads.
+        _resumable = _resumable.Where(r => r.FileName != upload.File.Name || r.Size != upload.File.Size).ToArray();
         upload.ProgressChanged += _ => InvokeAsync(StateHasChanged);
+        upload.StatusChanged += _ => InvokeAsync(StateHasChanged);
         _ = ObserveAsync(upload);
     }
 
@@ -62,14 +102,37 @@
         await InvokeAsync(StateHasChanged);
     }
 
+    private async Task RefreshResumableAsync()
+    {
+        _resumable = await Uploader.GetResumableUploadsAsync();
+        StateHasChanged();
+    }
+
+    private async Task DiscardAsync(ResumableUpload pending)
+    {
+        try
+        {
+            await Uploader.DiscardResumableUploadAsync(pending.Id);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _startError = ex.Message;
+        }
+        await RefreshResumableAsync();
+    }
+
     private void ShowError(Exception ex) => _startError = ex.Message;
 
     private static string FormatSize(long bytes) => bytes switch
     {
         >= 1L << 30 => $"{bytes / (double)(1L << 30):0.00} GiB",
         >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MiB",
+        >= 1L << 10 => $"{bytes / (double)(1L << 10):0} KiB",
         _ => $"{bytes} B",
     };
+
+    private static string FormatEta(TimeSpan? eta) =>
+        eta is { } t ? $", {(t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"m\:ss"))} left" : "";
 
     public void Dispose()
     {

@@ -9,12 +9,17 @@ multipart URLs. The bytes never pass through your .NET server and never enter We
 - Expired presigned URLs (HTTP 403) are refreshed transparently
 - A part that keeps failing fails the whole upload **loudly** and cleans up the multipart upload
 - Cancel aborts the multipart upload on the server; each upload has its own handle and state
+- **Pause and resume**, and (opt-in) **resume after a page reload**: pick the same file again and only
+  the missing parts are sent
+- Live **speed and time remaining** on every progress update
+- Targets **.NET 8 and .NET 10** (net8.0 and net10.0 builds in both packages)
+- The full end-to-end suite passes against Cloudflare R2 as well as a local S3-compatible server
 - Stateless, tamper-proof server: an HMAC-signed upload token binds key, upload id, user and size
 - No UI opinion: a bare `<input type="file">` you style yourself
 
 | Package | Use in |
 |---|---|
-| `DirectUpload.Server` | ASP.NET Core host: maps the `start` / `part-urls` / `complete` / `abort` endpoints |
+| `DirectUpload.Server` | ASP.NET Core host: maps the `start` / `part-urls` / `parts` / `complete` / `abort` endpoints |
 | `DirectUpload.Blazor` | Blazor components (server and WebAssembly project): JS module, `DirectUploader`, `<DirectUploadInput>` |
 
 ## How it works
@@ -88,6 +93,10 @@ builder.Services.AddDirectUploadClient();
 @if (_upload is not null)
 {
     <progress max="1" value="@_upload.Progress.Fraction"></progress>
+    <span>@((_upload.Progress.BytesPerSecond / 1_048_576).ToString("0.0")) MiB/s,
+          @(_upload.Progress.EstimatedTimeRemaining?.ToString(@"h\:mm\:ss") ?? "--") left</span>
+    <button @onclick="_upload.PauseAsync">Pause</button>
+    <button @onclick="_upload.ResumeAsync">Resume</button>
     <button @onclick="_upload.CancelAsync">Cancel</button>
     <p>@_message</p>
 }
@@ -100,6 +109,7 @@ builder.Services.AddDirectUploadClient();
     {
         _upload = upload;
         upload.ProgressChanged += _ => InvokeAsync(StateHasChanged);
+        upload.StatusChanged += _ => InvokeAsync(StateHasChanged);   // Running / Paused / finished
         try
         {
             var result = await upload.Completion;  // UploadResult(Key, Size, ETag)
@@ -115,6 +125,35 @@ Prefer code over the component? Inject `DirectUploader` and call
 `StartAsync(elementReference, fileIndex, options)` on any `<input type="file">`.
 
 Do **not** use Blazor's `InputFile` (or suite upload components) for this: they marshal bytes into .NET.
+
+### Pause, resume and resume after a reload
+
+`PauseAsync()` stops sending bytes; parts already stored stay in storage, parts in flight are sent
+again on `ResumeAsync()`. The status is `UploadStatus.Paused` meanwhile, and `CancelAsync()` still
+works.
+
+A reload, a closed tab or a crashed browser normally loses the upload. Turn on `Resumable` and the
+upload continues where it stopped when the user picks **the same file** again (same name, size and
+last-modified time); the browser cannot reopen a file by itself.
+
+```csharp
+builder.Services.AddDirectUploadClient(o =>
+{
+    o.Resumable = true;
+    o.ResumeScope = "user-42";   // optional: keep users (or target folders) apart on a shared browser
+});
+```
+
+- The upload token is kept in `localStorage` until the upload completes, fails, is cancelled or the
+  token expires (`TokenLifetime`, default 24 hours). On resume the server lists the parts already in
+  storage (`POST {prefix}/parts`, S3 `ListParts`); only those matching the signed plan are skipped.
+- A resumed upload goes to the **object key chosen when it was first started**; the key policy and
+  `OnStartedAsync` do not run again. If the same file can go to different places in your app, set
+  `ResumeScope` per place.
+- Show what can be continued with `DirectUploader.GetResumableUploadsAsync()` and give one up with
+  `DiscardResumableUploadAsync(id)` (aborts it on the server). Uploads running in another tab are not
+  listed; Web Locks keep two tabs from resuming the same upload.
+- A **failed** upload is aborted as before and cannot be resumed.
 
 ## Bucket CORS
 
@@ -192,6 +231,9 @@ multipart uploads after N days (check whether your bucket already has the defaul
   rejected.
 - **Size is enforced.** `MaxFileSize` is checked at start; at completion the object size is compared
   with the signed size and the object is deleted on mismatch.
+- **Resume tokens live in the browser.** With `Resumable` on, the token sits in `localStorage` for
+  its lifetime. It is still bound to the user who started the upload, so another user on the same
+  browser cannot continue it; script running on your origin can read it, as it can read the page.
 - **Presigned URLs are narrow.** Each URL permits one `PUT` of one part of one upload, for
   `UrlExpiry` (default 1 hour). URLs are requested in batches as the upload progresses.
 - **Authorization is yours.** Chain `.RequireAuthorization(...)` on `MapDirectUpload`. Endpoints take
@@ -248,6 +290,8 @@ builder.Services.AddDirectUpload(o => { /* ... */ });
 | `ProgressIntervalMs` | 250 | progress callbacks into .NET at most 4×/s |
 | `UrlBatchSize` | 50 | part URLs per `part-urls` request |
 | `Headers` | none | extra headers for the endpoint calls (not sent to storage) |
+| `Resumable` | false | continue an interrupted upload when the same file is picked again |
+| `ResumeScope` | none | separates resumable uploads, e.g. per user or target folder |
 
 ## Running the sample and the tests
 
@@ -258,9 +302,15 @@ dotnet run --project samples/SampleApp/SampleApp
 
 dotnet test tests/DirectUpload.Server.Tests
 pwsh tests/DirectUpload.E2E/bin/Debug/net10.0/playwright.ps1 install chromium
-dotnet test tests/DirectUpload.E2E        # Playwright: all render modes, cancel, 403 refresh, failures
+dotnet test tests/DirectUpload.E2E        # Playwright: render modes, cancel, pause, resume after reload, 403 refresh, failures
 DIRECTUPLOAD_LARGE_FILE_GB=3 dotnet test tests/DirectUpload.E2E --filter Large_file
 ```
+
+To run the same E2E suite against real storage (verified with Cloudflare R2), put its settings in the
+sample's user secrets (`Storage:ServiceUrl` without a bucket path, `Storage:AccessKey`, `Storage:SecretKey`,
+`Storage:Bucket`, `Storage:Region`, `Storage:EnsureBucket=false`), allow `PUT` from `http://localhost:5212`
+with `ExposeHeaders: ["ETag"]` in the bucket CORS rule, and run with `DIRECTUPLOAD_E2E_STORAGE=user-secrets`.
+Completed test objects stay under `sample/` in that bucket.
 
 The official MinIO community images are no longer published, so `docker-compose.yml` uses
 [RustFS](https://github.com/rustfs/rustfs), an S3-compatible server with the same API. The library
@@ -272,10 +322,13 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: full build and test
 `dotnet pack` with the tag as version and a push to nuget.org via
 [Trusted Publishing](https://learn.microsoft.com/nuget/nuget-org/trusted-publishing) (no stored API key).
 
-## Limitations (v0.1)
+## Limitations
 
-See [docs/roadmap.md](docs/roadmap.md): no resume after page reload, no Azure Blob Storage, no
-drag-and-drop or ready-made UI, no per-part checksums.
+See [docs/roadmap.md](docs/roadmap.md): no Azure Blob Storage, no drag-and-drop or ready-made UI, no
+per-part checksums, and a resumed upload trusts that a file with the same name, size and
+last-modified time has the same content (the final size check still applies).
+
+Changes per version: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

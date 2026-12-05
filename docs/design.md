@@ -1,4 +1,4 @@
-# Design — BlazorDirectUpload v0.1
+# Design — BlazorDirectUpload
 
 ## Goal
 
@@ -9,20 +9,23 @@ expired URLs refresh transparently, and a permanently failing part fails the upl
 ## Components
 
 ```
-DirectUpload.Server   (net8.0)  DirectUploadService  ── IAmazonS3 (app-registered)
+DirectUpload.Server   (net8.0, net10.0)  DirectUploadService  ── IAmazonS3 (app-registered)
                                  UploadTokenSigner (HMAC-SHA256)
                                  PartSizing
                                  IUploadKeyPolicy / IUploadLifecycleHandler (extension points)
-                                 MapDirectUpload: POST start | part-urls | complete | abort
-DirectUpload.Blazor   (net8.0)  wwwroot/directUpload.js  (slicing, XHR PUT, retry, abort, progress)
-                                 DirectUploader → UploadHandle (Progress, Completion, CancelAsync)
+                                 MapDirectUpload: POST start | part-urls | parts | complete | abort
+DirectUpload.Blazor   (net8.0, net10.0)  wwwroot/directUpload.js  (slicing, XHR PUT, retry, abort,
+                                 pause/resume, resume records, progress + speed)
+                                 DirectUploader → UploadHandle (Progress, Completion, Pause/Resume/CancelAsync)
                                  <DirectUploadInput>
 src/Shared/Contracts.cs          wire DTOs, compiled into the server as internal types
 ```
 
 ## Verified APIs (AWSSDK.S3 4.0.104.4, ASP.NET Core 8 / Blazor)
 
-All compiled against and exercised end-to-end against an S3-compatible server:
+All compiled against and exercised end-to-end, by the full Playwright suite, against RustFS (local, CI)
+and Cloudflare R2 (2026-12-05, v0.2: including `ListParts` resume, abort, a 0-byte object and a 1 GiB
+upload; run with `DIRECTUPLOAD_E2E_STORAGE=user-secrets`):
 
 | Call | Notes |
 |---|---|
@@ -31,6 +34,7 @@ All compiled against and exercised end-to-end against an S3-compatible server:
 | `CompleteMultipartUploadAsync(... PartETags = List<PartETag>)` | `PartETag.PartNumber` is `int?` in v4 |
 | `GetObjectMetadataAsync(bucket, key)` | size verification after completion |
 | `AbortMultipartUploadAsync(AbortMultipartUploadRequest)` | `NoSuchUpload` treated as already aborted |
+| `ListPartsAsync(ListPartsRequest { MaxParts, PartNumberMarker })` | v0.2 resume; `PartNumberMarker` is a string, `NextPartNumberMarker` / `IsTruncated` / `Size` are nullable; `Parts` may be null |
 | `PutCORSConfigurationAsync` | v4 name for PutBucketCors (sample bootstrap) |
 | `IJSRuntime.InvokeAsync<IJSObjectReference>("import", ...)` | JS isolation module from `_content/DirectUpload.Blazor/` |
 | `ElementReference` passed to JS | arrives as the DOM element; `input.files[i]` read in JS |
@@ -58,6 +62,51 @@ All compiled against and exercised end-to-end against an S3-compatible server:
    must equal the signed size (object deleted otherwise).
 8. **Local storage: RustFS**, because the MinIO community images are no longer pullable. The code
    only speaks the S3 API.
+
+9. **Targets net8.0 and net10.0** (v0.2). .NET 8 still has the widest install base; net10.0 is the
+   current LTS and lets a .NET 10 app get a build against Components.Web 10.x. .NET 9 and 11 apps use
+   the nearest lower build.
+
+## Pause and resume (v0.2)
+
+**Pause within a session.** `pause(id)` sets `paused` and, during the transfer phase, aborts the
+controller and in-flight XHRs. Finished parts stay in `state.done`; aborted parts are not in it and are
+sent again. The transfer loop treats a rejection with neither `cancelled` nor `fatal` set as a pause
+(this also covers a resume that arrives while the workers are still unwinding), waits on a resume
+promise, and runs the remaining parts with a fresh `AbortController`. Cancel while paused rejects that
+promise and cleans up as usual. Pausing during `complete` is refused (`pause` returns false).
+`fail()` ignores AbortErrors: the abort was done by whoever stopped the transfers, and stopping
+again from an unwinding worker could abort the fresh controller of an upload that was already resumed.
+
+**Resume after a reload (opt-in `Resumable`).** The browser cannot reopen a `File` after a reload
+(storing it in IndexedDB copies the bytes in Chromium), so the user picks the file again and we match it:
+
+1. `start` stores a record in `localStorage` (one key per upload, `directUpload:resume:v1:<id>`, so tabs
+   never overwrite each other's records): fingerprint
+   `endpoint|scope|name|size|lastModified`, token, plan, `expiresAt` (new field on the `start`
+   response, so JS keeps treating the token as opaque).
+2. A new upload of a file with a matching, unexpired record takes a Web Lock on the record, then calls
+   `parts`. The server runs `ListParts` (paged, 1,000 per page) and returns only parts whose number and
+   size fit the signed plan; the client skips those. Anything else is re-uploaded (same part number
+   overwrites).
+3. `parts` 400/404 (token expired or invalid, upload gone) drops the record and starts fresh; 403
+   (another user's upload) leaves the record alone and starts fresh; anything else (401, 429, 5xx,
+   offline) keeps the record and fails like `start` would. Cancelling during this check aborts the
+   upload on the server and drops the record.
+4. The record is removed when the upload completes, fails or is cancelled. Failures still abort.
+
+Web Locks (`directUpload:<record id>`) keep two tabs, or two uploads in one page, from driving the same
+multipart upload. Without Web Locks (insecure contexts) resume still works, single-tab.
+
+Not verified on resume: that the bytes are the same as before. A changed file with the same name,
+size and mtime would produce a mixed object of the right size. Per-part checksums (roadmap) would close this.
+
+## Speed and time remaining (v0.2)
+
+JS computes bytes per second over a sliding 5 s window of progress samples (0 until a second of data,
+clamped at 0 when a retried part rewinds in-flight bytes) and sends it as the third `OnProgress`
+argument. A 1 s heartbeat keeps the value honest when bytes stop flowing. Bytes skipped on resume are
+in the first sample and never count as speed. `UploadProgress.EstimatedTimeRemaining` is derived in .NET.
 
 ## Retry and failure semantics (JS)
 

@@ -8,6 +8,16 @@ public readonly record struct UploadProgress(long BytesUploaded, long TotalBytes
 {
     /// <summary>Progress between 0 and 1 (1 for an empty file).</summary>
     public double Fraction => TotalBytes == 0 ? 1 : (double)BytesUploaded / TotalBytes;
+
+    /// <summary>
+    /// Transfer speed over the last few seconds, in bytes per second. 0 until there is a second of
+    /// data, while paused, and when nothing is moving. Parts skipped on resume do not count.
+    /// </summary>
+    public double BytesPerSecond { get; init; }
+
+    /// <summary>Estimated time left at the current speed; null while the speed is unknown or 0.</summary>
+    public TimeSpan? EstimatedTimeRemaining =>
+        BytesPerSecond > 0 ? TimeSpan.FromSeconds(Math.Max(0, TotalBytes - BytesUploaded) / BytesPerSecond) : null;
 }
 
 /// <summary>The stored object.</summary>
@@ -24,7 +34,21 @@ public enum UploadStatus
     Failed,
     /// <summary>Cancelled by the app; the multipart upload was aborted.</summary>
     Cancelled,
+    /// <summary>Paused by the app: finished parts stay in storage, call <see cref="UploadHandle.ResumeAsync"/> to continue.</summary>
+    Paused,
 }
+
+/// <summary>
+/// An upload that was interrupted (page reload, closed tab, crash) and can be continued by picking the
+/// same file again with <see cref="DirectUploadClientOptions.Resumable"/> on.
+/// </summary>
+/// <param name="Id">Id to pass to <see cref="DirectUploader.DiscardResumableUploadAsync"/>.</param>
+/// <param name="FileName">Name of the file; the user must pick this same file to resume.</param>
+/// <param name="Size">Size of the file in bytes.</param>
+/// <param name="BytesUploaded">Bytes this browser saw stored before the interruption (storage is checked again on resume).</param>
+/// <param name="StartedAt">When the upload was started.</param>
+/// <param name="ExpiresAt">When the upload token expires; after that the upload cannot be resumed.</param>
+public sealed record ResumableUpload(string Id, string FileName, long Size, long BytesUploaded, DateTimeOffset StartedAt, DateTimeOffset ExpiresAt);
 
 /// <summary>An upload failed. The message says why (part failure, CORS, server rejection).</summary>
 public sealed class DirectUploadException(string message, string? cleanupError = null)

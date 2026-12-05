@@ -44,3 +44,8 @@ main { max-width: 48rem; }
 .uploads .status { margin: 0 .5rem; font-weight: 600; }
 .uploads .result { font-family: monospace; font-size: .85rem; color: #2b7a0b; }
 .error { color: #b00020; }
+.uploads .speed { color: #555; font-size: .9rem; margin-right: .5rem; }
+.uploads button { margin-left: .25rem; }
+.resumable { border: 1px dashed #c90; border-radius: 6px; padding: .5rem .75rem; margin: 1rem 0; }
+.resumable h2 { font-size: 1rem; margin: 0; }
+.resumable ul { padding-left: 1.2rem; margin: .25rem 0; }

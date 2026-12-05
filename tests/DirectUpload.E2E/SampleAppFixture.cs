@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using Amazon.Runtime;
 using Amazon.S3;
 using Amazon.S3.Model;
@@ -12,12 +14,23 @@ namespace DirectUpload.E2E;
 /// <summary>
 /// Runs the sample app against the S3-compatible server from docker-compose.yml and a Chromium browser.
 /// Prerequisites: <c>docker compose up -d</c> and <c>pwsh bin/Debug/net10.0/playwright.ps1 install chromium</c>.
+/// With <c>DIRECTUPLOAD_E2E_STORAGE=user-secrets</c> it uses the storage configured in the sample's user
+/// secrets instead (e.g. Cloudflare R2) and serves the sample on <c>http://localhost:5212</c>, the origin the
+/// bucket CORS rule must allow.
 /// </summary>
 public sealed class SampleAppFixture : IAsyncLifetime
 {
-    public const string Bucket = "directupload-e2e";
     public const int PartSizeMiB = 5;
-    private const string StorageUrl = "http://localhost:9000";
+    private const string LocalStorageUrl = "http://localhost:9000";
+    private const string ExternalBaseUrl = "http://localhost:5212";
+
+    /// <summary>Storage settings from the sample's user secrets, or null for the local docker-compose storage.</summary>
+    private static readonly IReadOnlyDictionary<string, string>? External = LoadExternalStorage();
+
+    /// <summary>True when running against storage from the sample's user secrets (see the class summary).</summary>
+    public static bool UsesExternalStorage => External is not null;
+
+    public static string Bucket => External?["Storage:Bucket"] ?? "directupload-e2e";
 
     // The sample is started with --no-build, so it must use the configuration the tests were built with.
 #if DEBUG
@@ -33,12 +46,12 @@ public sealed class SampleAppFixture : IAsyncLifetime
     public string BaseUrl { get; private set; } = "";
     public IBrowser Browser { get; private set; } = null!;
     public IAmazonS3 S3 { get; } = new AmazonS3Client(
-        new BasicAWSCredentials("directupload", "directupload-secret"),
+        new BasicAWSCredentials(External?["Storage:AccessKey"] ?? "directupload", External?["Storage:SecretKey"] ?? "directupload-secret"),
         new AmazonS3Config
         {
-            ServiceURL = StorageUrl,
+            ServiceURL = External?["Storage:ServiceUrl"] ?? LocalStorageUrl,
             ForcePathStyle = true,
-            AuthenticationRegion = "us-east-1",
+            AuthenticationRegion = External?.GetValueOrDefault("Storage:Region") ?? "us-east-1",
             RequestChecksumCalculation = RequestChecksumCalculation.WHEN_REQUIRED,
             ResponseChecksumValidation = ResponseChecksumValidation.WHEN_REQUIRED,
         });
@@ -47,20 +60,20 @@ public sealed class SampleAppFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
-        using (var http = new HttpClient())
+        if (!UsesExternalStorage)
         {
+            using var http = new HttpClient();
             try
             {
-                (await http.GetAsync($"{StorageUrl}/health")).EnsureSuccessStatusCode();
+                (await http.GetAsync($"{LocalStorageUrl}/health")).EnsureSuccessStatusCode();
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException($"S3-compatible storage is not reachable at {StorageUrl}. Run `docker compose up -d` first.", ex);
+                throw new InvalidOperationException($"S3-compatible storage is not reachable at {LocalStorageUrl}. Run `docker compose up -d` first.", ex);
             }
         }
 
-        var port = FreePort();
-        BaseUrl = $"http://127.0.0.1:{port}";
+        BaseUrl = UsesExternalStorage ? ExternalBaseUrl : $"http://127.0.0.1:{FreePort()}";
         var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../samples/SampleApp/SampleApp"));
         var start = new ProcessStartInfo("dotnet", $"run --no-build --no-launch-profile -c {Configuration} --project \"{project}\" --urls {BaseUrl}")
         {
@@ -69,7 +82,18 @@ public sealed class SampleAppFixture : IAsyncLifetime
             UseShellExecute = false,
         };
         start.Environment["ASPNETCORE_ENVIRONMENT"] = "Development";
-        start.Environment["Storage__Bucket"] = Bucket;
+        if (!UsesExternalStorage)
+        {
+            // Pin every storage setting: environment variables beat user secrets, so a developer who points
+            // the sample at real storage (e.g. R2 via `dotnet user-secrets`) still runs the tests locally.
+            start.Environment["Storage__ServiceUrl"] = LocalStorageUrl;
+            start.Environment["Storage__AccessKey"] = "directupload";
+            start.Environment["Storage__SecretKey"] = "directupload-secret";
+            start.Environment["Storage__Region"] = "us-east-1";
+            start.Environment["Storage__ForcePathStyle"] = "true";
+            start.Environment["Storage__EnsureBucket"] = "true";
+            start.Environment["Storage__Bucket"] = Bucket;
+        }
         start.Environment["DirectUpload__PartSizeMiB"] = PartSizeMiB.ToString();
         _app = Process.Start(start)!;
         _app.OutputDataReceived += (_, e) => { lock (_appLog) _appLog.AppendLine(e.Data); };
@@ -130,6 +154,28 @@ public sealed class SampleAppFixture : IAsyncLifetime
             await _app.WaitForExitAsync();
         }
         S3.Dispose();
+    }
+
+    private static IReadOnlyDictionary<string, string>? LoadExternalStorage()
+    {
+        if (Environment.GetEnvironmentVariable("DIRECTUPLOAD_E2E_STORAGE") != "user-secrets")
+            return null;
+
+        var project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../samples/SampleApp/SampleApp/SampleApp.csproj"));
+        var id = Regex.Match(File.ReadAllText(project), "<UserSecretsId>([^<]+)</UserSecretsId>").Groups[1].Value;
+        var root = OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Microsoft", "UserSecrets")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".microsoft", "usersecrets");
+        var path = Path.Combine(root, id, "secrets.json");
+        if (id.Length == 0 || !File.Exists(path))
+            throw new InvalidOperationException($"DIRECTUPLOAD_E2E_STORAGE=user-secrets, but the sample has no user secrets at {path}.");
+
+        var settings = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllText(path))!
+            .ToDictionary(p => p.Key, p => p.Value.ToString(), StringComparer.OrdinalIgnoreCase);
+        foreach (var key in new[] { "Storage:ServiceUrl", "Storage:AccessKey", "Storage:SecretKey", "Storage:Bucket" })
+            if (!settings.ContainsKey(key))
+                throw new InvalidOperationException($"The sample's user secrets lack {key}.");
+        return settings;
     }
 
     private static int FreePort()

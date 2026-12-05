@@ -2,9 +2,17 @@
 //
 // The File object never leaves JavaScript: .NET only sees file metadata,
 // progress numbers and the final result. Every upload has its own state
-// (keyed by id), so cancelling or failing one upload never touches another.
+// (keyed by id), so cancelling, pausing or failing one upload never touches another.
+//
+// Resume after a page reload (opt-in, config.resumable): the upload token is kept in
+// localStorage (one key per upload) together with a fingerprint of the file. When the same file is picked again, the
+// server lists the parts already in storage ("parts") and only the missing ones are sent.
 
 const uploads = new Map();
+const STORE_PREFIX = "directUpload:resume:v1:";
+const LOCK_PREFIX = "directUpload:";
+const SPEED_WINDOW_MS = 5000;
+const HEARTBEAT_MS = 1000;
 
 export function getFiles(input) {
   return Array.from(input?.files ?? [], (f) => ({ name: f.name, size: f.size, contentType: f.type || "" }));
@@ -20,16 +28,26 @@ export function start(id, input, fileIndex, config, dotnetRef) {
     file,
     config,
     dotnetRef,
-    endpoint: new URL(config.endpoint.replace(/\/?$/, "/"), document.baseURI),
+    endpoint: endpointUrl(config.endpoint),
     controller: new AbortController(),
     xhrs: new Set(),
     cancelled: false,
     fatal: null,
+    paused: false,
+    resumeWaiter: null,
+    phase: "starting", // starting | transfer | completing
     token: null,
+    plan: null, // { partSize, partCount }
+    done: new Map(), // partNumber -> { eTag, size }
+    record: null, // resume record, when resumable
+    releaseLock: null,
   };
   uploads.set(id, state);
 
-  run(state).finally(() => uploads.delete(id));
+  run(state).finally(() => {
+    uploads.delete(id);
+    state.releaseLock?.();
+  });
   return { name: file.name, size: file.size, contentType: file.type || "" };
 }
 
@@ -38,7 +56,70 @@ export function cancel(id) {
   if (!state) return false;
   state.cancelled = true;
   stopTransfers(state);
+  state.resumeWaiter?.reject(stopped());
   return true;
+}
+
+/** Stops sending bytes but keeps the multipart upload and every finished part. */
+export function pause(id) {
+  const state = uploads.get(id);
+  if (!state || state.cancelled || state.fatal || state.paused || state.phase === "completing") return false;
+  state.paused = true;
+  if (state.phase === "transfer") stopTransfers(state);
+  return true;
+}
+
+export function resume(id) {
+  const state = uploads.get(id);
+  if (!state || !state.paused || state.cancelled) return false;
+  state.paused = false;
+  // Only pause aborts during the transfer phase; a pause before it left the controller (and any
+  // start/parts fetch tied to it) alive, and replacing it would make that fetch uncancellable.
+  if (state.controller.signal.aborted) state.controller = new AbortController();
+  const waiter = state.resumeWaiter;
+  state.resumeWaiter = null;
+  waiter?.resolve();
+  return true;
+}
+
+/** Interrupted resumable uploads for this endpoint and scope that no tab is working on. */
+export async function listResumable(endpoint, scope) {
+  const href = endpointUrl(endpoint).href;
+  const held = await heldLocks();
+  for (const s of uploads.values()) if (s.record) held.add(LOCK_PREFIX + s.record.id); // also without Web Locks
+  return store
+    .list()
+    .filter((r) => r.endpoint === href && r.scope === (scope ?? "") && !held.has(LOCK_PREFIX + r.id))
+    .map((r) => ({
+      id: r.id,
+      fileName: r.fileName,
+      size: r.size,
+      bytesUploaded: r.uploadedBytes ?? 0,
+      startedAt: r.createdAt,
+      expiresAt: r.expiresAt * 1000,
+    }));
+}
+
+/** Aborts an interrupted upload on the server and forgets it. */
+export async function discardResumable(id, config) {
+  const record = store.get(id);
+  if (!record) return false;
+  const release = await tryLock(LOCK_PREFIX + id);
+  if (!release) throw new Error("This upload is running and cannot be discarded; cancel it instead.");
+  try {
+    const ctx = { endpoint: new URL(record.endpoint), config, controller: new AbortController() };
+    try {
+      await api(ctx, "abort", { token: record.token });
+    } catch (err) {
+      // An expired or invalid token (400) or a vanished upload (404) leaves nothing to clean up but
+      // the record. Anything else (401, 403, 5xx, offline) keeps it so it can be retried.
+      if (!isGone(err)) throw err;
+    }
+    store.remove(id);
+    return true;
+  } finally {
+    release();
+  }
 }
 
 async function run(state) {
@@ -48,6 +129,7 @@ async function run(state) {
   } catch (err) {
     stopTransfers(state);
     const abortError = state.token ? await abortOnServer(state) : null;
+    forget(state);
     if (state.cancelled) {
       await notify(state, "OnCancelled", abortError);
     } else {
@@ -56,10 +138,70 @@ async function run(state) {
     }
     return;
   }
+  forget(state);
   await notify(state, "OnCompleted", result);
 }
 
 async function upload(state) {
+  const { file } = state;
+  if (!(state.config.resumable && (await tryResume(state)))) await startNew(state);
+  throwIfStopped(state);
+
+  const { partCount } = state.plan;
+  const urls = new UrlCache(state, partCount);
+  const loaded = new Map(); // partNumber -> bytes sent so far (in-flight parts)
+  const progress = new ProgressReporter(state, file.size, () => {
+    let bytes = 0;
+    for (const p of state.done.values()) bytes += p.size;
+    for (const v of loaded.values()) bytes += v;
+    return bytes;
+  });
+
+  state.phase = "transfer";
+  try {
+    await progress.flush(); // a resumed upload starts at the bytes already in storage
+    for (;;) {
+      if (state.paused) {
+        progress.pause();
+        await progress.flush();
+        await waitForResume(state);
+        progress.resume();
+      }
+      try {
+        await transferParts(state, urls, loaded, progress);
+      } catch (err) {
+        loaded.clear();
+        // Only cancel, a fatal part error and pause abort transfers. Neither of the first two
+        // happened, so this was a pause, possibly already resumed while the workers unwound.
+        if (!state.cancelled && !state.fatal) {
+          if (!state.paused && state.controller.signal.aborted) {
+            // Cannot happen (resume always leaves a live controller); never spin on it.
+            throw new Error("Upload stopped unexpectedly.");
+          }
+          continue;
+        }
+        throw err;
+      }
+      if (!state.paused) break;
+    }
+  } finally {
+    progress.stop();
+  }
+
+  throwIfStopped(state);
+  state.phase = "completing";
+  if (state.done.size !== partCount) {
+    // Belt and braces: never complete with a missing part.
+    throw new Error(`Only ${state.done.size} of ${partCount} parts were uploaded.`);
+  }
+  await progress.flush();
+
+  const parts = [...state.done].map(([partNumber, p]) => ({ partNumber, eTag: p.eTag }));
+  parts.sort((a, b) => a.partNumber - b.partNumber);
+  return await api(state, "complete", { token: state.token, parts });
+}
+
+async function startNew(state) {
   const { file, config } = state;
   const started = await api(state, "start", {
     fileName: file.name,
@@ -67,24 +209,84 @@ async function upload(state) {
     size: file.size,
   });
   state.token = started.token;
-  throwIfStopped(state);
+  state.plan = { partSize: started.partSize, partCount: started.partCount };
 
-  const { partSize, partCount } = started;
-  const urls = new UrlCache(state, partCount);
-  const loaded = new Map(); // partNumber -> bytes sent so far (in-flight parts)
-  let doneBytes = 0;
-  const progress = new ProgressReporter(state, file.size, () => {
-    let inFlight = 0;
-    for (const v of loaded.values()) inFlight += v;
-    return doneBytes + inFlight;
-  });
+  if (config.resumable) {
+    const record = {
+      id: state.id,
+      fingerprint: fingerprint(state),
+      endpoint: state.endpoint.href,
+      scope: config.resumeScope ?? "",
+      token: started.token,
+      key: started.key,
+      partSize: started.partSize,
+      partCount: started.partCount,
+      expiresAt: started.expiresAt,
+      fileName: file.name,
+      size: file.size,
+      createdAt: Date.now(),
+      uploadedBytes: 0,
+    };
+    state.releaseLock = await tryLock(LOCK_PREFIX + record.id);
+    state.record = record;
+    store.put(record);
+  }
+}
 
-  const parts = [];
-  let next = 1;
+async function tryResume(state) {
+  const fp = fingerprint(state);
+  const soon = Date.now() + 60_000; // a token about to expire is not worth resuming
+  for (const record of store.list().filter((r) => r.fingerprint === fp)) {
+    if (record.expiresAt * 1000 <= soon) {
+      store.remove(record.id);
+      continue;
+    }
+    const release = await tryLock(LOCK_PREFIX + record.id);
+    if (!release) continue; // another tab (or upload in this page) is on it
+
+    let listed;
+    try {
+      listed = await api(state, "parts", { token: record.token });
+    } catch (err) {
+      release();
+      if (err?.name === "AbortError") {
+        // Cancelled while checking: the user gave this upload up, so let run() abort and forget it.
+        if (state.cancelled) {
+          state.token = record.token;
+          state.record = record;
+        }
+        throw err;
+      }
+      if (err.status === 403) continue; // someone else's upload on a shared browser: leave it alone
+      if (isGone(err)) {
+        store.remove(record.id); // expired, invalid or gone from storage
+        continue;
+      }
+      throw err; // 401, 429, 5xx, offline: keep the record and fail as a fresh start would
+    }
+
+    state.token = record.token;
+    state.plan = { partSize: record.partSize, partCount: record.partCount };
+    state.record = record;
+    state.releaseLock = release;
+    for (const p of listed.parts) state.done.set(p.partNumber, { eTag: p.eTag, size: p.size });
+    saveProgress(state);
+    return true;
+  }
+  return false;
+}
+
+async function transferParts(state, urls, loaded, progress) {
+  const { partSize, partCount } = state.plan;
+  const { file } = state;
+  const queue = [];
+  for (let n = 1; n <= partCount; n++) if (!state.done.has(n)) queue.push(n);
+  if (queue.length === 0) return;
+
   const worker = async () => {
-    while (next <= partCount) {
+    while (queue.length > 0) {
       throwIfStopped(state);
-      const partNumber = next++;
+      const partNumber = queue.shift();
       const begin = (partNumber - 1) * partSize;
       const blob = file.slice(begin, Math.min(begin + partSize, file.size));
       const eTag = await uploadPart(state, urls, partNumber, blob, (n) => {
@@ -92,32 +294,19 @@ async function upload(state) {
         progress.tick();
       });
       loaded.delete(partNumber);
-      doneBytes += blob.size;
-      parts.push({ partNumber, eTag });
+      state.done.set(partNumber, { eTag, size: blob.size });
+      saveProgress(state);
       progress.tick();
     }
   };
 
-  try {
-    const workers = Array.from({ length: Math.max(1, Math.min(config.concurrency, partCount)) }, worker);
-    // allSettled-then-throw: when one part fails fatally the siblings are
-    // stopped (stopTransfers) and we wait for them to unwind before aborting.
-    const outcomes = await Promise.allSettled(workers.map((w) => w.catch((e) => { fail(state, e); throw e; })));
-    const rejected = outcomes.find((o) => o.status === "rejected");
-    if (rejected) throw state.fatal ?? rejected.reason;
-  } finally {
-    progress.stop();
-  }
-
-  throwIfStopped(state);
-  if (parts.length !== partCount) {
-    // Belt and braces: never complete with a missing part.
-    throw new Error(`Only ${parts.length} of ${partCount} parts were uploaded.`);
-  }
-  await progress.flush();
-
-  parts.sort((a, b) => a.partNumber - b.partNumber);
-  return await api(state, "complete", { token: state.token, parts });
+  // allSettled-then-throw: when one part fails fatally (or the upload is paused) the
+  // siblings are stopped (stopTransfers) and we wait for them to unwind.
+  const count = Math.max(1, Math.min(state.config.concurrency, queue.length));
+  const workers = Array.from({ length: count }, () => worker().catch((e) => { fail(state, e); throw e; }));
+  const outcomes = await Promise.allSettled(workers);
+  const rejected = outcomes.find((o) => o.status === "rejected");
+  if (rejected) throw state.fatal ?? rejected.reason;
 }
 
 async function uploadPart(state, urls, partNumber, blob, onProgress) {
@@ -173,7 +362,7 @@ function put(state, url, blob, onProgress) {
     xhr.upload.onprogress = (e) => onProgress(e.loaded);
     xhr.onload = () => { done(); resolve({ status: xhr.status, eTag: xhr.getResponseHeader("ETag") }); };
     xhr.onerror = () => { done(); reject(new Error("Network error while uploading a part (check bucket CORS and connectivity).")); };
-    xhr.onabort = () => { done(); reject(new DOMException("Upload stopped.", "AbortError")); };
+    xhr.onabort = () => { done(); reject(stopped()); };
     xhr.send(blob);
   });
 }
@@ -190,7 +379,7 @@ class UrlCache {
     if (!this.pending.has(partNumber)) {
       const numbers = [];
       for (let n = partNumber; n <= this.partCount && numbers.length < this.batch; n++) {
-        if (!this.pending.has(n)) numbers.push(n);
+        if (!this.pending.has(n) && !this.state.done.has(n)) numbers.push(n);
       }
       const request = api(this.state, "part-urls", { token: this.state.token, partNumbers: numbers })
         .then((r) => new Map(r.urls.map((u) => [u.partNumber, u.url])));
@@ -200,7 +389,7 @@ class UrlCache {
           if (!url) throw new Error(`Server returned no URL for part ${n}.`);
           return url;
         });
-        p.catch(() => this.pending.delete(n)); // allow a retry after a failed fetch
+        p.catch(() => this.pending.delete(n)); // allow a retry after a failed (or paused) fetch
         this.pending.set(n, p);
       }
     }
@@ -218,8 +407,13 @@ class ProgressReporter {
     this.total = total;
     this.read = read;
     this.last = -1;
+    this.lastRate = -1;
     this.timer = null;
     this.interval = state.config.progressIntervalMs;
+    this.samples = [];
+    this.paused = false;
+    // A heartbeat keeps the speed honest when bytes stop flowing (stall, offline).
+    this.heartbeat = setInterval(() => this.tick(), Math.max(HEARTBEAT_MS, this.interval));
   }
 
   tick() {
@@ -233,37 +427,62 @@ class ProgressReporter {
 
   async flush() {
     const value = Math.min(this.read(), this.total);
-    if (value === this.last) return;
+    const rate = this.paused ? 0 : this.rate(value);
+    if (value === this.last && rate === this.lastRate) return;
     this.last = value;
-    await notify(this.state, "OnProgress", value, this.total);
+    this.lastRate = rate;
+    await notify(this.state, "OnProgress", value, this.total, rate);
+  }
+
+  /** Bytes per second over the last few seconds; 0 until there is a second of data. */
+  rate(value) {
+    const now = performance.now();
+    this.samples.push([now, value]);
+    while (this.samples.length > 2 && now - this.samples[1][0] >= SPEED_WINDOW_MS) this.samples.shift();
+    const [t0, v0] = this.samples[0];
+    const seconds = (now - t0) / 1000;
+    return seconds >= 1 ? Math.max(0, Math.round((value - v0) / seconds)) : 0;
+  }
+
+  pause() {
+    this.paused = true;
+    this.samples = [];
+  }
+
+  resume() {
+    this.paused = false;
+    this.samples = [];
   }
 
   stop() {
     clearTimeout(this.timer);
+    clearInterval(this.heartbeat);
     this.timer = null;
   }
 }
 
-async function api(state, action, body) {
-  const attempts = action === "part-urls" ? state.config.maxAttempts : 1;
+async function api(ctx, action, body) {
+  const idempotent = action === "part-urls" || action === "parts";
+  const attempts = idempotent ? ctx.config.maxAttempts : 1;
   for (let attempt = 1; ; attempt++) {
     let response;
     try {
-      response = await fetch(new URL(action, state.endpoint), {
+      response = await fetch(new URL(action, ctx.endpoint), {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...(state.config.headers ?? {}) },
+        headers: { "Content-Type": "application/json", ...(ctx.config.headers ?? {}) },
         body: JSON.stringify(body),
-        signal: action === "abort" ? undefined : state.controller.signal,
+        // abort runs as cleanup after cancel, so it must not be tied to the cancelled signal.
+        signal: action === "abort" ? undefined : ctx.controller.signal,
       });
     } catch (err) {
       if (err?.name === "AbortError" || attempt >= attempts) throw err;
-      await delay(state, 500 * 2 ** (attempt - 1));
+      await delay(ctx, 500 * 2 ** (attempt - 1));
       continue;
     }
     if (response.ok) return await response.json();
     if (response.status >= 500 && attempt < attempts) {
-      await delay(state, 500 * 2 ** (attempt - 1));
+      await delay(ctx, 500 * 2 ** (attempt - 1));
       continue;
     }
     let detail = "";
@@ -273,7 +492,9 @@ async function api(state, action, body) {
     } catch {
       /* not JSON */
     }
-    throw new Error(`Upload ${action} failed: HTTP ${response.status}${detail ? ` - ${detail}` : ""}`);
+    const error = new Error(`Upload ${action} failed: HTTP ${response.status}${detail ? ` - ${detail}` : ""}`);
+    error.status = response.status;
+    throw error;
   }
 }
 
@@ -286,9 +507,24 @@ async function abortOnServer(state) {
   }
 }
 
+function waitForResume(state) {
+  return new Promise((resolve, reject) => {
+    if (state.cancelled) return reject(stopped());
+    state.resumeWaiter = { resolve, reject };
+  });
+}
+
 function fail(state, err) {
-  if (!state.fatal && !state.cancelled && err?.name !== "AbortError") state.fatal = err;
+  // An AbortError means whoever stopped the transfers (cancel, pause, an earlier fatal error) already
+  // did so. Stopping again here could hit the fresh controller of an upload resumed meanwhile.
+  if (state.fatal || state.cancelled || err?.name === "AbortError") return;
+  state.fatal = err;
   stopTransfers(state);
+}
+
+/** The server says the upload cannot be continued: token expired or invalid (400), upload gone (404). */
+function isGone(err) {
+  return err?.status === 400 || err?.status === 404;
 }
 
 function stopTransfers(state) {
@@ -298,16 +534,20 @@ function stopTransfers(state) {
 
 function throwIfStopped(state) {
   if (state.cancelled || state.fatal || state.controller.signal.aborted) {
-    throw state.fatal ?? new DOMException("Upload stopped.", "AbortError");
+    throw state.fatal ?? stopped();
   }
 }
 
-function delay(state, ms) {
+function stopped() {
+  return new DOMException("Upload stopped.", "AbortError");
+}
+
+function delay(ctx, ms) {
   return new Promise((resolve, reject) => {
-    const signal = state.controller.signal;
-    if (signal.aborted) return reject(new DOMException("Upload stopped.", "AbortError"));
+    const signal = ctx.controller.signal;
+    if (signal.aborted) return reject(stopped());
     const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("Upload stopped.", "AbortError")); }, { once: true });
+    signal.addEventListener("abort", () => { clearTimeout(timer); reject(stopped()); }, { once: true });
   });
 }
 
@@ -317,5 +557,110 @@ async function notify(state, method, ...args) {
   } catch (err) {
     // The component or circuit may be gone; the upload itself is unaffected.
     console.warn(`DirectUpload: ${method} callback failed`, err);
+  }
+}
+
+// ---- resume bookkeeping ---------------------------------------------------------------
+
+function endpointUrl(endpoint) {
+  return new URL(endpoint.replace(/\/?$/, "/"), document.baseURI);
+}
+
+function fingerprint(state) {
+  const { file, config } = state;
+  return [state.endpoint.href, config.resumeScope ?? "", file.name, file.size, file.lastModified].join("|");
+}
+
+function saveProgress(state) {
+  if (!state.record) return;
+  let bytes = 0;
+  for (const p of state.done.values()) bytes += p.size;
+  state.record.uploadedBytes = bytes;
+  store.put(state.record);
+}
+
+/** The upload ended (completed, failed or cancelled): there is nothing left to resume. */
+function forget(state) {
+  if (state.record) store.remove(state.record.id);
+  state.record = null;
+}
+
+// One key per record, so tabs that update different uploads never overwrite each other's records.
+// Storage disabled, full or corrupt: resume is best effort and simply does not happen.
+const store = {
+  list() {
+    const records = [];
+    try {
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(STORE_PREFIX)) keys.push(key);
+      }
+      const now = Date.now();
+      for (const key of keys) {
+        const record = parse(localStorage.getItem(key));
+        if (record && record.expiresAt * 1000 > now) records.push(record);
+        else localStorage.removeItem(key);
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    return records;
+  },
+  get(id) {
+    try {
+      const record = parse(localStorage.getItem(STORE_PREFIX + id));
+      return record && record.expiresAt * 1000 > Date.now() ? record : null;
+    } catch {
+      return null;
+    }
+  },
+  put(record) {
+    try {
+      localStorage.setItem(STORE_PREFIX + record.id, JSON.stringify(record));
+    } catch {
+      /* quota or private mode */
+    }
+  },
+  remove(id) {
+    try {
+      localStorage.removeItem(STORE_PREFIX + id);
+    } catch {
+      /* storage unavailable */
+    }
+  },
+};
+
+function parse(json) {
+  try {
+    const value = JSON.parse(json ?? "null");
+    return value && typeof value === "object" && typeof value.id === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Holds a Web Lock until the returned release function is called; null when it is taken. */
+async function tryLock(name) {
+  if (!navigator.locks?.request) return () => {}; // no Web Locks (insecure context): single-tab semantics
+  let release;
+  const held = new Promise((r) => (release = r));
+  const acquired = await new Promise((resolve) => {
+    navigator.locks
+      .request(name, { ifAvailable: true }, (lock) => {
+        resolve(lock !== null);
+        return lock ? held : undefined;
+      })
+      .catch(() => resolve(false));
+  });
+  return acquired ? release : null;
+}
+
+async function heldLocks() {
+  try {
+    const snapshot = await navigator.locks?.query?.();
+    return new Set((snapshot?.held ?? []).map((l) => l.name));
+  } catch {
+    return new Set();
   }
 }

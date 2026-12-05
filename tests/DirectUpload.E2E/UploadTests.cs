@@ -15,11 +15,21 @@ public sealed partial class UploadTests(SampleAppFixture app) : IAsyncLifetime
     private IPage _page = null!;
     private readonly ConcurrentQueue<string> _apiCalls = new();
     private readonly ConcurrentDictionary<string, string> _keysByFile = new();
+    private readonly ConcurrentQueue<int> _partPuts = new();   // part numbers of every storage PUT the page sent
+    private readonly ConcurrentQueue<int> _partsStored = new(); // part numbers storage answered 200 for
 
     public async Task InitializeAsync()
     {
         _context = await app.Browser.NewContextAsync();
         _page = await _context.NewPageAsync();
+        _page.Request += (_, r) =>
+        {
+            if (r.Method == "PUT" && StorageParts.IsMatch(r.Url)) _partPuts.Enqueue(PartNumber(r));
+        };
+        _page.Response += (_, r) =>
+        {
+            if (r.Request.Method == "PUT" && StorageParts.IsMatch(r.Url) && r.Status == 200) _partsStored.Enqueue(PartNumber(r.Request));
+        };
         _page.Request += (_, r) =>
         {
             if (r.Url.Contains("/uploads/")) _apiCalls.Enqueue($"{r.Url[(r.Url.IndexOf("/uploads/") + 9)..]} {r.PostData}");
@@ -188,6 +198,128 @@ public sealed partial class UploadTests(SampleAppFixture app) : IAsyncLifetime
         Assert.Equal(Sha256(File.OpenRead(second)), Sha256(stored.ResponseStream));
     }
 
+    [Theory]
+    [InlineData("server", "Server")]
+    [InlineData("wasm", "WebAssembly")]
+    public async Task Pause_holds_the_upload_and_resume_sends_only_unfinished_parts(string path, string expectedRenderer)
+    {
+        var file = CreateFile("pausable.bin", 40 * MiB); // 8 parts
+        await SlowDownStorageAsync();
+        await OpenAsync(path, expectedRenderer);
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("pausable.bin");
+        await Expect(upload.GetByTestId("speed")).ToContainTextAsync("/s", new() { Timeout = 30_000 });
+        await WaitUntilAsync(() => _partsStored.Count >= 2, "two parts stored");
+        var storedBeforePause = _partsStored.ToHashSet();
+        await Task.Delay(500); // let the page process those responses
+        await upload.GetByTestId("pause").ClickAsync();
+
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Paused");
+        await Expect(upload.GetByTestId("speed")).ToHaveCountAsync(0);
+        var putsAtPause = _partPuts.Count;
+        await Task.Delay(2500);
+        Assert.Equal(putsAtPause, _partPuts.Count); // nothing is sent while paused
+
+        await upload.GetByTestId("resume").ClickAsync();
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 90_000 });
+
+        Assert.Empty(_partPuts.Skip(putsAtPause).Intersect(storedBeforePause));
+        Assert.Single(_apiCalls, c => c.StartsWith("start"));
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, await upload.GetByTestId("result-key").InnerTextAsync());
+        Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
+    }
+
+    [Theory]
+    [InlineData("server", "Server")]
+    [InlineData("wasm", "WebAssembly")]
+    public async Task Resuming_right_after_pausing_completes(string path, string expectedRenderer)
+    {
+        var file = CreateFile("quick-resume.bin", 30 * MiB);
+        await SlowDownStorageAsync();
+        await OpenAsync(path, expectedRenderer);
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("quick-resume.bin");
+        await WaitUntilAsync(() => _partPuts.Count >= 2, "parts in flight");
+        // Resume while the paused workers are still unwinding.
+        await upload.GetByTestId("pause").ClickAsync();
+        await upload.GetByTestId("resume").ClickAsync();
+
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 60_000 });
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, await upload.GetByTestId("result-key").InnerTextAsync());
+        Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
+    }
+
+    [Fact]
+    public async Task Cancel_while_paused_aborts_and_forgets_the_upload()
+    {
+        var file = CreateFile("paused-cancel.bin", 30 * MiB);
+        await SlowDownStorageAsync();
+        await OpenAsync("wasm", "WebAssembly");
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        var upload = Upload("paused-cancel.bin");
+        await WaitForKeyAsync("paused-cancel.bin");
+        await upload.GetByTestId("pause").ClickAsync();
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Paused");
+        await upload.GetByTestId("cancel").ClickAsync();
+
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Cancelled", new() { Timeout = 30_000 });
+        var key = _keysByFile["paused-cancel.bin"];
+        Assert.Contains(_apiCalls, c => c.StartsWith("abort"));
+        Assert.Empty(await app.PendingUploadsAsync(key));
+        Assert.Equal(0, await ResumeRecordCountAsync());
+    }
+
+    [Theory]
+    [InlineData("server", "Server")]
+    [InlineData("wasm", "WebAssembly")]
+    public async Task Upload_interrupted_by_a_reload_resumes_when_the_same_file_is_picked_again(string path, string expectedRenderer)
+    {
+        var file = CreateFile("resume.bin", 30 * MiB); // 6 parts
+        await InterruptAfterPartsAsync(path, expectedRenderer, file, storedParts: [1, 2]);
+        var key = _keysByFile["resume.bin"];
+
+        await Expect(_page.GetByTestId("resumable")).ToHaveAttributeAsync("data-file", "resume.bin");
+        var callsBefore = _apiCalls.Count;
+        var putsBefore = _partPuts.Count;
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+
+        var upload = Upload("resume.bin");
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 60_000 });
+        Assert.Equal(key, await upload.GetByTestId("result-key").InnerTextAsync());
+
+        var calls = _apiCalls.Skip(callsBefore).ToList();
+        Assert.Contains(calls, c => c.StartsWith("parts "));
+        Assert.DoesNotContain(calls, c => c.StartsWith("start"));
+        var puts = _partPuts.Skip(putsBefore).ToHashSet();
+        Assert.DoesNotContain(1, puts);
+        Assert.DoesNotContain(2, puts);
+        Assert.Superset(new HashSet<int> { 3, 4, 5, 6 }, puts);
+
+        using var stored = await app.S3.GetObjectAsync(SampleAppFixture.Bucket, key);
+        Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
+        await Expect(_page.GetByTestId("resumable")).ToHaveCountAsync(0);
+        Assert.Equal(0, await ResumeRecordCountAsync());
+    }
+
+    [Fact]
+    public async Task Interrupted_upload_can_be_discarded()
+    {
+        var file = CreateFile("discard.bin", 12 * MiB); // 3 parts
+        await InterruptAfterPartsAsync("server", "Server", file, storedParts: [1]);
+        var key = _keysByFile["discard.bin"];
+        Assert.NotEmpty(await app.PendingUploadsAsync(key));
+
+        await _page.GetByTestId("resumable").GetByTestId("discard").ClickAsync();
+
+        await Expect(_page.GetByTestId("resumable")).ToHaveCountAsync(0);
+        Assert.Contains(_apiCalls, c => c.StartsWith("abort"));
+        Assert.Empty(await app.PendingUploadsAsync(key));
+        Assert.Equal(0, await ResumeRecordCountAsync());
+    }
+
     /// <summary>Opt-in: set DIRECTUPLOAD_LARGE_FILE_GB (e.g. 3) to upload a file of that size.</summary>
     [SkippableLargeFileFact]
     public async Task Large_file_uploads()
@@ -204,7 +336,7 @@ public sealed partial class UploadTests(SampleAppFixture app) : IAsyncLifetime
         Assert.Equal(gib * 1024 * MiB, meta.ContentLength);
     }
 
-    private static readonly Regex StorageParts = new(@"/directupload-e2e/.*[?&]partNumber=\d+");
+    private static readonly Regex StorageParts = new($@"/{Regex.Escape(SampleAppFixture.Bucket)}/.*[?&]partNumber=\d+");
     private static readonly Dictionary<string, string> Cors = new() { ["Access-Control-Allow-Origin"] = "*" };
 
     private static int PartNumber(IRequest request) =>
@@ -223,9 +355,58 @@ public sealed partial class UploadTests(SampleAppFixture app) : IAsyncLifetime
         }
     });
 
+    /// <summary>
+    /// Starts uploading <paramref name="file"/>, lets only <paramref name="storedParts"/> reach storage, then reloads
+    /// the page mid-upload, as a user closing the tab would. Storage is back to normal afterwards.
+    /// </summary>
+    private async Task InterruptAfterPartsAsync(string path, string expectedRenderer, string file, int[] storedParts)
+    {
+        using var release = new CancellationTokenSource();
+        await _page.RouteAsync(StorageParts, async route =>
+        {
+            if (!storedParts.Contains(PartNumber(route.Request)))
+            {
+                try { await Task.Delay(Timeout.Infinite, release.Token); } catch (OperationCanceledException) { }
+                try { await route.AbortAsync(); } catch (PlaywrightException) { }
+                return;
+            }
+            try { await route.ContinueAsync(); } catch (PlaywrightException) { }
+        });
+        await OpenAsync(path, expectedRenderer);
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+        await WaitUntilAsync(() => storedParts.All(_partsStored.Contains), $"parts {string.Join(", ", storedParts)} stored");
+        await Task.Delay(500); // let the page record them
+
+        // Leave and reopen the page, as a reload would. Wait only for the commit: the old document's
+        // part requests are still held by the route above until it is gone.
+        await _page.GotoAsync($"{app.BaseUrl}/{path}", new() { WaitUntil = WaitUntilState.Commit });
+        await _page.UnrouteAllAsync(new() { Behavior = UnrouteBehavior.IgnoreErrors });
+        release.Cancel();
+        await WaitUntilInteractiveAsync(expectedRenderer);
+    }
+
+    private Task<int> ResumeRecordCountAsync() =>
+        _page.EvaluateAsync<int>("Object.keys(localStorage).filter(k => k.startsWith('directUpload:resume:')).length");
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what, int timeoutSeconds = 30)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline) throw new TimeoutException($"Timed out waiting for: {what}.");
+            await Task.Delay(100);
+        }
+    }
+
     private async Task OpenAsync(string path, string? expectedRenderer)
     {
         await _page.GotoAsync($"{app.BaseUrl}/{path}");
+        await WaitUntilInteractiveAsync(expectedRenderer);
+    }
+
+    private async Task WaitUntilInteractiveAsync(string? expectedRenderer)
+    {
         await Expect(_page.Locator("[data-testid=file-input]:not([disabled])")).ToBeVisibleAsync(new() { Timeout = 60_000 });
         if (expectedRenderer is not null)
             await Expect(_page.GetByTestId("render-mode")).ToContainTextAsync(expectedRenderer);

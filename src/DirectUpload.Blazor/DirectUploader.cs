@@ -10,7 +10,10 @@ namespace DirectUpload.Blazor;
 /// </summary>
 public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOptions> defaults) : IAsyncDisposable
 {
-    private const string ModulePath = "./_content/DirectUpload.Blazor/directUpload.js";
+    // Versioned so a browser never keeps running the module of an older package after an upgrade:
+    // the JS <-> .NET callbacks change between versions.
+    private static readonly string ModulePath =
+        $"./_content/DirectUpload.Blazor/directUpload.js?v={typeof(DirectUploader).Assembly.GetName().Version}";
     private Task<IJSObjectReference>? _module;
 
     /// <summary>Files currently selected in <paramref name="input"/> (metadata only).</summary>
@@ -31,7 +34,7 @@ public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOpt
         config.Validate();
 
         var module = await GetModuleAsync();
-        var handle = new UploadHandle(Guid.NewGuid().ToString("N"), id => module.InvokeVoidAsync("cancel", id).AsTask());
+        var handle = new UploadHandle(Guid.NewGuid().ToString("N"), (method, id) => module.InvokeAsync<bool>(method, id).AsTask());
         try
         {
             handle.File = await module.InvokeAsync<SelectedFile>("start", handle.Id, input, fileIndex, config, handle.Reference);
@@ -43,6 +46,44 @@ public sealed class DirectUploader(IJSRuntime js, IOptions<DirectUploadClientOpt
         }
         return handle;
     }
+
+    /// <summary>
+    /// Interrupted uploads (page reload, closed tab, crash) that resume when the user picks the same file
+    /// again. Only uploads started with <see cref="DirectUploadClientOptions.Resumable"/> on, for the same
+    /// endpoint and <see cref="DirectUploadClientOptions.ResumeScope"/>, that no tab is working on.
+    /// </summary>
+    public async Task<IReadOnlyList<ResumableUpload>> GetResumableUploadsAsync(DirectUploadClientOptions? options = null)
+    {
+        var config = options ?? defaults.Value;
+        var module = await GetModuleAsync();
+        var records = await module.InvokeAsync<ResumableRecord[]>("listResumable", config.Endpoint, config.ResumeScope);
+        return records
+            .Select(r => new ResumableUpload(r.Id, r.FileName, r.Size, r.BytesUploaded,
+                DateTimeOffset.FromUnixTimeMilliseconds(r.StartedAt), DateTimeOffset.FromUnixTimeMilliseconds(r.ExpiresAt)))
+            .ToArray();
+    }
+
+    /// <summary>
+    /// Gives up an interrupted upload: aborts the multipart upload on the server (removing the stored parts)
+    /// and forgets it in this browser. Returns false when it is unknown.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The upload is running in this or another tab, or the server could not be reached.</exception>
+    public async Task<bool> DiscardResumableUploadAsync(string id, DirectUploadClientOptions? options = null)
+    {
+        var config = (options ?? defaults.Value).Clone();
+        config.Validate();
+        var module = await GetModuleAsync();
+        try
+        {
+            return await module.InvokeAsync<bool>("discardResumable", id, config);
+        }
+        catch (JSException ex)
+        {
+            throw new InvalidOperationException(ex.Message, ex);
+        }
+    }
+
+    private sealed record ResumableRecord(string Id, string FileName, long Size, long BytesUploaded, long StartedAt, long ExpiresAt);
 
     private Task<IJSObjectReference> GetModuleAsync() =>
         _module ??= js.InvokeAsync<IJSObjectReference>("import", ModulePath).AsTask();

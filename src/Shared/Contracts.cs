@@ -1,6 +1,6 @@
-// Wire contract between DirectUpload.Blazor (browser) and DirectUpload.Server.
-// Compiled into both assemblies as internal types, so a host app that
-// references both packages never sees duplicate public types. JSON uses
+// Wire contract between the browser (DirectUpload.Blazor's directUpload.js) and DirectUpload.Server.
+// Compiled into the server only, as internal types; directUpload.js builds and reads this JSON by
+// hand, so change both in the same commit and run the E2E tests. JSON uses
 // JsonSerializerDefaults.Web (camelCase, case-insensitive).
 namespace DirectUpload.Contracts;
 
@@ -17,6 +17,25 @@ internal sealed class StartUploadResponse
     public string Key { get; set; } = "";
     public long PartSize { get; set; }
     public int PartCount { get; set; }
+    /// <summary>Token expiry in Unix seconds, so the client can drop stale resume records without parsing the token.</summary>
+    public long ExpiresAt { get; set; }
+}
+
+internal sealed class UploadedPartsRequest
+{
+    public string Token { get; set; } = "";
+}
+
+internal sealed class UploadedPart
+{
+    public int PartNumber { get; set; }
+    public string ETag { get; set; } = "";
+    public long Size { get; set; }
+}
+
+internal sealed class UploadedPartsResponse
+{
+    public UploadedPart[] Parts { get; set; } = [];
 }
 
 internal sealed class PartUrlsRequest

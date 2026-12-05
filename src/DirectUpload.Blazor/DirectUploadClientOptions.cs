@@ -21,6 +21,26 @@ public sealed class DirectUploadClientOptions
     /// <summary>Extra headers sent with calls to the upload endpoints (e.g. <c>Authorization</c> for bearer-token apps). Never sent to storage.</summary>
     public IDictionary<string, string> Headers { get; set; } = new Dictionary<string, string>();
 
+    /// <summary>
+    /// Lets an interrupted upload (page reload, closed tab, crash) continue where it stopped when the
+    /// user picks the same file again: same name, size and last-modified time, same <see cref="Endpoint"/>
+    /// and <see cref="ResumeScope"/>. The upload token is kept in the browser's localStorage until the
+    /// upload completes, fails, is cancelled or its token expires. Default false.
+    /// </summary>
+    /// <remarks>
+    /// A resumed upload continues to the object key decided when it was first started; the key policy
+    /// and <c>OnStartedAsync</c> do not run again. Use <see cref="ResumeScope"/> when the same file may
+    /// legitimately go to different places.
+    /// </remarks>
+    public bool Resumable { get; set; }
+
+    /// <summary>
+    /// Separates resumable uploads, e.g. per signed-in user or per target folder: an upload only resumes,
+    /// and is only listed by <see cref="DirectUploader.GetResumableUploadsAsync"/>, within the same scope.
+    /// Default empty.
+    /// </summary>
+    public string? ResumeScope { get; set; }
+
     internal DirectUploadClientOptions Clone() => new()
     {
         Endpoint = Endpoint,
@@ -28,6 +48,8 @@ public sealed class DirectUploadClientOptions
         MaxAttempts = MaxAttempts,
         ProgressIntervalMs = ProgressIntervalMs,
         UrlBatchSize = UrlBatchSize,
+        Resumable = Resumable,
+        ResumeScope = ResumeScope,
         Headers = new Dictionary<string, string>(Headers),
     };
 

@@ -27,6 +27,7 @@ internal sealed class DirectUploadService(
     ILogger<DirectUploadService> logger)
 {
     public const int MaxPartUrlsPerRequest = 1000;
+    private const int ListPartsPageSize = 1000;
 
     private DirectUploadOptions Options => options.Value;
 
@@ -69,7 +70,57 @@ internal sealed class DirectUploadService(
             Key = token.Key,
             PartSize = plan.PartSize,
             PartCount = plan.PartCount,
+            ExpiresAt = token.ExpiresAtUnix,
         };
+    }
+
+    /// <summary>
+    /// Parts already stored for the upload, so a client can resume after a page reload. Only parts
+    /// that match the signed plan (number in range, exact size) are returned; anything else is
+    /// simply uploaded again, which overwrites it.
+    /// </summary>
+    public async Task<UploadedPartsResponse> ListPartsAsync(UploadedPartsRequest request, HttpContext http, CancellationToken ct)
+    {
+        var token = Validate(request.Token, http);
+        var plan = new PartPlan(token.PartSize, token.PartCount);
+        var parts = new Dictionary<int, UploadedPart>();
+        int? marker = null;
+        try
+        {
+            // At most 10,000 parts at 1,000 per page; the page guard protects against a server
+            // that keeps reporting truncation without advancing the marker.
+            for (var page = 0; page <= PartSizing.MaxParts / ListPartsPageSize; page++)
+            {
+                var response = await s3.ListPartsAsync(new ListPartsRequest
+                {
+                    BucketName = Options.BucketName,
+                    Key = token.Key,
+                    UploadId = token.UploadId,
+                    MaxParts = ListPartsPageSize,
+                    PartNumberMarker = marker?.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                }, ct);
+
+                foreach (var part in response.Parts ?? [])
+                {
+                    if (part.PartNumber is not int number || number < 1 || number > token.PartCount)
+                        continue;
+                    var expectedSize = number == token.PartCount ? plan.LastPartSize(token.Size) : token.PartSize;
+                    if (part.Size != expectedSize || string.IsNullOrWhiteSpace(part.ETag))
+                        continue;
+                    parts[number] = new UploadedPart { PartNumber = number, ETag = part.ETag.Trim('"'), Size = expectedSize };
+                }
+
+                if (response.IsTruncated != true || response.NextPartNumberMarker is not int next || next <= (marker ?? 0))
+                    break;
+                marker = next;
+            }
+        }
+        catch (AmazonS3Exception ex) when (ex.ErrorCode == "NoSuchUpload")
+        {
+            throw new UploadRequestException(404, "The upload no longer exists in storage (completed, aborted or cleaned up).");
+        }
+
+        return new UploadedPartsResponse { Parts = [.. parts.Values.OrderBy(p => p.PartNumber)] };
     }
 
     public async Task<PartUrlsResponse> GetPartUrlsAsync(PartUrlsRequest request, HttpContext http)

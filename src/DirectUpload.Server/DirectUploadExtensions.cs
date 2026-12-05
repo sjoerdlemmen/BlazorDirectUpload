@@ -43,7 +43,7 @@ public static class DirectUploadServiceCollectionExtensions
 public static class DirectUploadEndpointRouteBuilderExtensions
 {
     /// <summary>
-    /// Maps <c>POST {prefix}/start</c>, <c>/part-urls</c>, <c>/complete</c> and <c>/abort</c>.
+    /// Maps <c>POST {prefix}/start</c>, <c>/part-urls</c>, <c>/parts</c> (resume), <c>/complete</c> and <c>/abort</c>.
     /// Chain <c>.RequireAuthorization()</c> on the result unless anonymous uploads are intended.
     /// </summary>
     public static RouteGroupBuilder MapDirectUpload(this IEndpointRouteBuilder endpoints, string prefix = "/uploads")
@@ -54,6 +54,8 @@ public static class DirectUploadEndpointRouteBuilderExtensions
             Run(() => service.StartAsync(body, http, http.RequestAborted)));
         group.MapPost("/part-urls", (PartUrlsRequest body, DirectUploadService service, HttpContext http) =>
             Run(() => service.GetPartUrlsAsync(body, http)));
+        group.MapPost("/parts", (UploadedPartsRequest body, DirectUploadService service, HttpContext http) =>
+            Run(() => service.ListPartsAsync(body, http, http.RequestAborted)));
         group.MapPost("/complete", (CompleteUploadRequest body, DirectUploadService service, HttpContext http) =>
             Run(() => service.CompleteAsync(body, http, http.RequestAborted)));
         group.MapPost("/abort", (AbortUploadRequest body, DirectUploadService service, HttpContext http) =>
