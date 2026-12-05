@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 (2026-12-05)
 
 ### Added
 - **Pause while offline** (`DirectUploadClientOptions.PauseWhileOffline`, default on): when the browser
