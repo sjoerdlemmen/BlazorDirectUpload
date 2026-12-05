@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-05)
 
 ### Added
 - **Pause and resume**: `UploadHandle.PauseAsync()` / `ResumeAsync()` and `UploadStatus.Paused`.
