@@ -1,7 +1,7 @@
 # TASK_STATE — BlazorDirectUpload
 
 v0.1.0 is public on GitHub (sjoerdlemmen/BlazorDirectUpload) and nuget.org (Trusted Publishing via
-release.yml on a `v*` tag). v0.2.0 committed to main (7209ad5), CI green, tag v0.2.0 prepared locally; publishing happens when the tag is pushed.
+release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
 
 ## v0.2 plan / status
 - [x] Libraries multi-target net8.0 + net10.0 (unit tests run on both); sample packages bumped past
@@ -16,8 +16,8 @@ release.yml on a `v*` tag). v0.2.0 committed to main (7209ad5), CI green, tag v0
       versioned module path, cancel during resume check: all fixed
 - [x] README, design.md, roadmap.md, CHANGELOG.md, version 0.2.0
 - [x] Commit + push (7209ad5), CI green
-- [ ] Push tag v0.2.0 (Sjoerd; auto mode blocks git push), then check the Release workflow and nuget.org
-- [ ] Follow-up: bump actions/checkout, setup-dotnet, upload-artifact past v4 (Node.js 20 deprecation warning in CI)
+- [x] Tag v0.2.0 pushed; Release workflow green; both packages 0.2.0 listed on nuget.org (2026-12-05)
+- [x] Actions bumped to checkout@v7, setup-dotnet@v6, upload-artifact@v7 (Node.js 20 deprecation)
 - [x] R2 verification (2026-12-05): full E2E suite (18 tests) + 1 GiB upload green against Cloudflare R2
       (bucket directupload-test, credentials in the sample's user secrets, run with
       DIRECTUPLOAD_E2E_STORAGE=user-secrets); test objects deleted afterwards
