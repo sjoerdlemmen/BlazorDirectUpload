@@ -22,6 +22,7 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
       (bucket directupload-test, credentials in the sample's user secrets, run with
       DIRECTUPLOAD_E2E_STORAGE=user-secrets); test objects deleted afterwards
 - [x] E2E fixture pins local storage via env vars, so R2 user secrets never leak into local/CI runs
+- [x] Project CLAUDE.md (ground rules, layout, build/test, pitfalls); sample comment lists /parts
 
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS

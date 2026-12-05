@@ -57,7 +57,7 @@ app.UseAntiforgery();
 
 app.MapStaticAssets();
 
-// 4. The endpoints: POST /uploads/start, /part-urls, /complete, /abort.
+// 4. The endpoints: POST /uploads/start, /part-urls, /parts, /complete, /abort.
 //    The sample is anonymous; a real app adds .RequireAuthorization().
 app.MapDirectUpload("/uploads");
 
