@@ -36,7 +36,7 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
       full suite green twice (26 + 1 skipped)
 - [x] README, design.md, roadmap.md, CHANGELOG (0.3.0, 2026-12-05), version 0.3.0
 - [x] Committed (4bc4b19); release commit + annotated tag v0.3.0 prepared locally after go-ahead
-- [ ] Sjoerd pushes main, then the tag; check the Release workflow (first run with the v7/v6 actions) and nuget.org
+- [x] Pushed; CI and Release (first run on the v7/v6 actions) green, both packages 0.3.0 on nuget.org
 
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS
