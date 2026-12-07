@@ -9,6 +9,11 @@ using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.Playwright;
 
+// Each collection starts its own sample app. With user-secrets storage they all need the one origin
+// (http://localhost:5212) the bucket CORS rule allows, so they cannot run side by side; running serially
+// also keeps the timing-sensitive tests stable.
+[assembly: CollectionBehavior(DisableTestParallelization = true)]
+
 namespace DirectUpload.E2E;
 
 /// <summary>
@@ -18,7 +23,7 @@ namespace DirectUpload.E2E;
 /// secrets instead (e.g. Cloudflare R2) and serves the sample on <c>http://localhost:5212</c>, the origin the
 /// bucket CORS rule must allow.
 /// </summary>
-public sealed class SampleAppFixture : IAsyncLifetime
+public class SampleAppFixture : IAsyncLifetime
 {
     public const int PartSizeMiB = 5;
     private const string LocalStorageUrl = "http://localhost:9000";
@@ -39,9 +44,18 @@ public sealed class SampleAppFixture : IAsyncLifetime
     private const string Configuration = "Release";
 #endif
 
+    private readonly bool _partChecksums;
     private Process? _app;
     private IPlaywright? _playwright;
     private readonly StringBuilder _appLog = new();
+
+    public SampleAppFixture()
+        : this(partChecksums: false)
+    {
+    }
+
+    /// <param name="partChecksums">Starts the sample with <c>DirectUpload:PartChecksums</c> on.</param>
+    protected SampleAppFixture(bool partChecksums) => _partChecksums = partChecksums;
 
     public string BaseUrl { get; private set; } = "";
     public IBrowser Browser { get; private set; } = null!;
@@ -95,6 +109,8 @@ public sealed class SampleAppFixture : IAsyncLifetime
             start.Environment["Storage__Bucket"] = Bucket;
         }
         start.Environment["DirectUpload__PartSizeMiB"] = PartSizeMiB.ToString();
+        if (_partChecksums)
+            start.Environment["DirectUpload__PartChecksums"] = "true";
         _app = Process.Start(start)!;
         _app.OutputDataReceived += (_, e) => { lock (_appLog) _appLog.AppendLine(e.Data); };
         _app.ErrorDataReceived += (_, e) => { lock (_appLog) _appLog.AppendLine(e.Data); };
@@ -192,4 +208,13 @@ public sealed class SampleAppFixture : IAsyncLifetime
 public sealed class SampleAppCollection : ICollectionFixture<SampleAppFixture>
 {
     public const string Name = "sample app";
+}
+
+/// <summary>The sample app with <c>DirectUploadOptions.PartChecksums</c> on.</summary>
+public sealed class ChecksumSampleAppFixture() : SampleAppFixture(partChecksums: true);
+
+[CollectionDefinition(Name)]
+public sealed class ChecksumSampleAppCollection : ICollectionFixture<ChecksumSampleAppFixture>
+{
+    public const string Name = "sample app with part checksums";
 }

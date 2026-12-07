@@ -35,6 +35,9 @@ upload; run with `DIRECTUPLOAD_E2E_STORAGE=user-secrets`):
 | `GetObjectMetadataAsync(bucket, key)` | size verification after completion |
 | `AbortMultipartUploadAsync(AbortMultipartUploadRequest)` | `NoSuchUpload` treated as already aborted |
 | `ListPartsAsync(ListPartsRequest { MaxParts, PartNumberMarker })` | v0.2 resume; `PartNumberMarker` is a string, `NextPartNumberMarker` / `IsTruncated` / `Size` are nullable; `Parts` may be null |
+| `InitiateMultipartUploadRequest { ChecksumAlgorithm = CRC32 }` | v0.4 part checksums; R2 ignores it (no algorithm in the response) |
+| `GetPreSignedUrlRequest.Headers["x-amz-checksum-crc32"]` | v0.4; ends up in `X-Amz-SignedHeaders`, so the browser must send exactly that value |
+| `PartETag { ChecksumCRC32 }` on complete | v0.4; RustFS checks it (`InvalidPart` on mismatch), R2 accepts and ignores it |
 | `PutCORSConfigurationAsync` | v4 name for PutBucketCors (sample bootstrap) |
 | `IJSRuntime.InvokeAsync<IJSObjectReference>("import", ...)` | JS isolation module from `_content/DirectUpload.Blazor/` |
 | `ElementReference` passed to JS | arrives as the DOM element; `input.files[i]` read in JS |
@@ -52,12 +55,14 @@ upload; run with `DIRECTUPLOAD_E2E_STORAGE=user-secrets`):
 3. **Upload state per id** (`Map<id, state>` in JS): own `AbortController`, own XHR set, own
    cancelled/fatal flags. Cancelling or failing one upload never touches another.
 4. **Part URLs are fetched lazily in batches** (default 50) instead of all at start. A 50 GB file at
-   10,000 parts would otherwise mean ~6 MB of URLs, many expired before use.
+   10,000 parts would otherwise mean ~6 MB of URLs, many expired before use. With part checksums a URL
+   is requested per part, after the part has been read (its checksum is signed into the URL).
 5. **XHR for part PUTs**: `fetch` has no upload progress; XHR gives byte-level progress and the
    `ETag` via `getResponseHeader`.
 6. **Stateless, tamper-proof token** instead of server state or prefix checks:
-   `base64url(json{k,u,sub,n,ct,s,ps,pc,exp}) + "." + base64url(HMACSHA256(key, json))`, compared
-   with `CryptographicOperations.FixedTimeEquals`.
+   `base64url(json{k,u,sub,n,ct,s,ps,pc,exp[,ck]}) + "." + base64url(HMACSHA256(key, json))`, compared
+   with `CryptographicOperations.FixedTimeEquals`. `ck` (v0.4, `"crc32"`) is only written when the
+   upload uses part checksums, so other tokens keep the v0.3 shape.
 7. **Size enforcement at completion**: part count must equal the signed plan and the object size
    must equal the signed size (object deleted otherwise).
 8. **Local storage: RustFS**, because the MinIO community images are no longer pullable. The code
@@ -150,6 +155,48 @@ snapshots in order (`selectFiles`, one per change event) and starts every file f
 (`start(..., selection)`). Without this, two quick drops uploaded the second set twice and the first
 not at all. `DirectUploader.StartAsync` on a plain input still reads `input.files` directly.
 
+## Part checksums (v0.4)
+
+Opt-in on the server (`DirectUploadOptions.PartChecksums`), because the browser follows the server:
+`start` answers `checksumAlgorithm: "crc32"` and the token records it (`ck`), so an upload keeps the
+setting it was started with even if the option changes while it is in flight.
+
+Flow per part: read the slice, compute its CRC32 (streamed, slicing-by-8, several hundred MB/s), ask
+`part-urls` for that one part with `checksums: [crc]`, PUT with `x-amz-checksum-crc32: crc`. The server
+puts the header in the presign request, so it is a **signed header**: a missing or different value is a
+403 (`SignatureDoesNotMatch`), bytes that do not match the value a 400 (`BadDigest`). `complete` sends
+each part's checksum (`PartETag.ChecksumCRC32`). The finished object has a composite CRC32 (`...-N`).
+
+Why CRC32 and not SHA-256: measured 2026-12-07 with presigned part PUTs.
+
+| | RustFS | Cloudflare R2 |
+|---|---|---|
+| `x-amz-checksum-sha256` | verified | **501 NotImplemented** |
+| `x-amz-checksum-crc32` | verified | verified |
+| `Content-MD5` | verified | verified |
+| `ListParts` returns part checksums | no | no |
+
+CRC32 is also what the AWS SDKs default to, and it can be computed while streaming, unlike
+`crypto.subtle` digests, which need the whole part in memory. MD5 would need a JS implementation too
+and gains nothing for detecting corruption.
+
+**Resume.** Neither storage returns part checksums from `ListParts`, so the browser keeps them: the
+resume record has `checksumAlgorithm` and `checksums[partNumber - 1]`, written with the progress. On
+resume each listed part is read again; it is kept only when its CRC32 equals the stored one, otherwise
+(file changed, or the part finished after the last save) it is sent again, overwriting it. This costs a
+local read of the stored parts, not a transfer.
+
+**Retry.** In checksum mode a 400 `BadDigest` on a part PUT (or a 400 whose error body cannot be read)
+is retried with backoff: corruption on the way can be transient. Any other 400 code (e.g. storage that
+does not support the header) is fatal at once. The URL and checksum stay the same, so a file that
+changed after its part was read keeps failing and the upload fails, rather than storing a mix of old
+and new content; Chromium often refuses to read a changed file in the first place (`NotReadableError`).
+`UrlCache` remembers which checksum each URL was signed for and asks for a new URL when a part reads
+differently.
+
+**Resume cost.** The stored parts are re-read one by one before the transfer starts, without progress
+callbacks; cancel is honoured after every part, pause once the transfer phase begins.
+
 ## Speed and time remaining (v0.2)
 
 JS computes bytes per second over a sliding 5 s window of progress samples (0 until a second of data,
@@ -167,6 +214,7 @@ Per part, up to `MaxAttempts` (default 5):
 | 2xx without readable ETag | fatal immediately: CORS `ExposeHeaders: ["ETag"]` message |
 | 403 | drop cached URL, fetch a fresh one via `part-urls`, retry immediately |
 | network error, 408, 429, 5xx | exponential backoff (0.5 s, 1 s, 2 s, ... max 8 s), retry |
+| 400 `BadDigest` with part checksums | same backoff, retry with the same checksum |
 | other 4xx | fatal immediately |
 | attempts exhausted | **throw** (never fall out of the loop silently) |
 

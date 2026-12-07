@@ -32,6 +32,7 @@ builder.Services.AddDirectUpload(o =>
     o.SigningKey = builder.Configuration["DirectUpload:SigningKey"]!;
     o.KeyPrefix = "sample/";
     o.PartSize = builder.Configuration.GetValue("DirectUpload:PartSizeMiB", 16) * PartSizing.MiB;
+    o.PartChecksums = builder.Configuration.GetValue("DirectUpload:PartChecksums", false);
 });
 
 // 3. The Blazor client (also registered in SampleApp.Client for WebAssembly). Resumable: an upload

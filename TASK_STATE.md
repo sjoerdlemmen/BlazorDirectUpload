@@ -38,6 +38,26 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
 - [x] Committed (4bc4b19); release commit + annotated tag v0.3.0 prepared locally after go-ahead
 - [x] Pushed; CI and Release (first run on the v7/v6 actions) green, both packages 0.3.0 on nuget.org
 
+## v0.4 plan / status
+- [x] Spike (2026-12-07): presigned part PUT with a signed checksum header against RustFS and R2.
+      R2: SHA-256 part checksums 501 NotImplemented; CRC32 and Content-MD5 verified; ListParts returns no
+      checksums on either. Chosen: CRC32, initiate with ChecksumAlgorithm CRC32, checksums on complete
+- [x] Server: `PartChecksums` option, token `ck`, `checksumAlgorithm` on start, `checksums` on part-urls
+      (signed `x-amz-checksum-crc32`), `checksum` per part on complete; 15 unit tests (67 on net8 + net10)
+- [x] JS: streamed CRC32 (slicing-by-8, checked against zlib), per-part URL requests, header on PUT,
+      400 retried in checksum mode, checksums in the resume record, resume re-checks stored parts
+- [x] E2E: second sample instance with PartChecksums (ChecksumSampleAppFixture, E2ETestBase; collections
+      run serially), 7 checksum tests (happy path Server + WASM, corrupted part refused by real storage
+      and resent, other 400 fatal with its code, quick pause+resume, resume with an edited file);
+      mutations (no resume check, no 400 retry) caught; full suite 33 + 1 skipped; checksum tests 7/7
+      against R2 (test objects deleted afterwards)
+- [x] Review fixes: only BadDigest (or unreadable body) retried, error code in part errors, cancel
+      honoured during resume re-check, lock released on unknown algorithm, URL re-signed when a part's
+      checksum changes, all checksums validated before presigning; docs: Blazor 0.4+ needed, resume
+      re-read cost, file-change wording
+- [x] README, design.md, roadmap.md, CHANGELOG (Unreleased)
+- [ ] Release 0.4.0 (version bump, CHANGELOG date, tag) after go-ahead
+
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS
   (S3-compatible, MinIO-style) in docker-compose. Code is provider-agnostic.

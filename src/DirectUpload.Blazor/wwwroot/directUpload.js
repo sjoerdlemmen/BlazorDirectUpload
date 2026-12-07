@@ -14,6 +14,12 @@
 //
 // Callbacks into .NET are never awaited by the upload itself: on Blazor Server a call made while the
 // circuit is disconnected is lost and never settles (see notify and deliver).
+//
+// Part checksums (server option PartChecksums; "start" answers checksumAlgorithm "crc32"): every part's
+// CRC32 is computed here before its URL is requested, signed into that URL by the server and sent as
+// x-amz-checksum-crc32, so storage refuses bytes that differ from what was read. The checksums are kept
+// in the resume record; a resumed upload re-reads the parts already in storage and sends again those
+// whose checksum changed (the file was modified since the first attempt).
 
 const uploads = new Map();
 const STORE_PREFIX = "directUpload:resume:v1:";
@@ -178,7 +184,8 @@ export function start(id, input, fileIndex, config, dotnetRef, selection) {
     phase: "starting", // starting | transfer | completing
     token: null,
     plan: null, // { partSize, partCount }
-    done: new Map(), // partNumber -> { eTag, size }
+    checksum: null, // "crc32" when the server wants part checksums
+    done: new Map(), // partNumber -> { eTag, size, checksum }
     record: null, // resume record, when resumable
     releaseLock: null,
   };
@@ -391,7 +398,8 @@ async function upload(state) {
   }
   progress.flush(); // not awaited: see notify()
 
-  const parts = [...state.done].map(([partNumber, p]) => ({ partNumber, eTag: p.eTag }));
+  const parts = [...state.done].map(([partNumber, p]) =>
+    state.checksum ? { partNumber, eTag: p.eTag, checksum: p.checksum } : { partNumber, eTag: p.eTag });
   parts.sort((a, b) => a.partNumber - b.partNumber);
   return await api(state, "complete", { token: state.token, parts });
 }
@@ -405,6 +413,7 @@ async function startNew(state) {
   });
   state.token = started.token;
   state.plan = { partSize: started.partSize, partCount: started.partCount };
+  state.checksum = checksumAlgorithm(started.checksumAlgorithm);
 
   if (config.resumable) {
     const record = {
@@ -416,6 +425,8 @@ async function startNew(state) {
       key: started.key,
       partSize: started.partSize,
       partCount: started.partCount,
+      checksumAlgorithm: state.checksum,
+      checksums: [], // index partNumber - 1, when checksumAlgorithm is set
       expiresAt: started.expiresAt,
       fileName: file.name,
       size: file.size,
@@ -460,11 +471,32 @@ async function tryResume(state) {
       throw err; // 401, 429, 5xx, offline: keep the record and fail as a fresh start would
     }
 
+    let checksum;
+    try {
+      checksum = checksumAlgorithm(record.checksumAlgorithm);
+    } catch (err) {
+      release();
+      throw err;
+    }
     state.token = record.token;
     state.plan = { partSize: record.partSize, partCount: record.partCount };
+    state.checksum = checksum;
     state.record = record;
     state.releaseLock = release;
-    for (const p of listed.parts) state.done.set(p.partNumber, { eTag: p.eTag, size: p.size });
+    for (const p of listed.parts) {
+      if (state.checksum) {
+        // Same name, size and date is not the same content: keep a stored part only when the file
+        // still has the bytes it was uploaded from. Anything else is sent again, which overwrites it.
+        // A local read, before any progress is reported; cancel is honoured after every part.
+        const stored = record.checksums?.[p.partNumber - 1];
+        const unchanged = !!stored && (await crc32Of(partBlob(state, p.partNumber))) === stored;
+        throwIfStopped(state);
+        if (!unchanged) continue;
+        state.done.set(p.partNumber, { eTag: p.eTag, size: p.size, checksum: stored });
+      } else {
+        state.done.set(p.partNumber, { eTag: p.eTag, size: p.size });
+      }
+    }
     saveProgress(state);
     return true;
   }
@@ -472,8 +504,7 @@ async function tryResume(state) {
 }
 
 async function transferParts(state, urls, loaded, progress) {
-  const { partSize, partCount } = state.plan;
-  const { file } = state;
+  const { partCount } = state.plan;
   const queue = [];
   for (let n = 1; n <= partCount; n++) if (!state.done.has(n)) queue.push(n);
   if (queue.length === 0) return;
@@ -482,14 +513,14 @@ async function transferParts(state, urls, loaded, progress) {
     while (queue.length > 0) {
       throwIfStopped(state);
       const partNumber = queue.shift();
-      const begin = (partNumber - 1) * partSize;
-      const blob = file.slice(begin, Math.min(begin + partSize, file.size));
-      const eTag = await uploadPart(state, urls, partNumber, blob, (n) => {
+      const blob = partBlob(state, partNumber);
+      const checksum = state.checksum ? await crc32Of(blob) : null;
+      const eTag = await uploadPart(state, urls, partNumber, blob, checksum, (n) => {
         loaded.set(partNumber, n);
         progress.tick();
       });
       loaded.delete(partNumber);
-      state.done.set(partNumber, { eTag, size: blob.size });
+      state.done.set(partNumber, { eTag, size: blob.size, checksum });
       saveProgress(state);
       progress.tick();
     }
@@ -504,16 +535,22 @@ async function transferParts(state, urls, loaded, progress) {
   if (rejected) throw state.fatal ?? rejected.reason;
 }
 
-async function uploadPart(state, urls, partNumber, blob, onProgress) {
+function partBlob(state, partNumber) {
+  const { partSize } = state.plan;
+  const begin = (partNumber - 1) * partSize;
+  return state.file.slice(begin, Math.min(begin + partSize, state.file.size));
+}
+
+async function uploadPart(state, urls, partNumber, blob, checksum, onProgress) {
   const maxAttempts = state.config.maxAttempts;
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     throwIfStopped(state);
-    const url = await urls.get(partNumber);
+    const url = await urls.get(partNumber, checksum);
     let response;
     try {
-      response = await put(state, url, blob, onProgress);
+      response = await put(state, url, blob, checksum, onProgress);
     } catch (err) {
       if (err?.name === "AbortError") throw err;
       if (offlineDuringTransfer(state)) throw stopped(); // sent again, with fresh attempts, once online
@@ -531,13 +568,22 @@ async function uploadPart(state, urls, partNumber, blob, onProgress) {
         }
         return eTag.replaceAll('"', "");
       }
-      lastError = new Error(`Part ${partNumber}: storage returned HTTP ${response.status}.`);
+      const code = /<Code>([^<]*)<\/Code>/.exec(response.body ?? "")?.[1] ?? "";
+      lastError = new Error(`Part ${partNumber}: storage returned HTTP ${response.status}${code ? ` (${code})` : ""}.`);
       if (response.status === 403) {
         // Most likely an expired presigned URL: get a fresh one and retry right away.
         urls.invalidate(partNumber);
         continue;
       }
-      if (response.status !== 408 && response.status !== 429 && response.status < 500) {
+      if (checksum && response.status === 400 && (code === "BadDigest" || code === "")) {
+        // The bytes that arrived do not match the checksum. Corruption on the way is worth another
+        // attempt; a file that changed since it was read keeps failing, which is the point. (An
+        // unreadable error body counts as BadDigest; any other 400 code is permanent.)
+        lastError = new Error(
+          `Part ${partNumber}: storage rejected it because its checksum does not match (HTTP 400). ` +
+            `The data was corrupted on the way, or the file changed while it was being uploaded.`
+        );
+      } else if (response.status !== 408 && response.status !== 429 && response.status < 500) {
         throw lastError; // permanent client error: retrying will not help
       }
     }
@@ -549,14 +595,19 @@ async function uploadPart(state, urls, partNumber, blob, onProgress) {
   throw new Error(`Part ${partNumber} failed after ${maxAttempts} attempts: ${lastError?.message ?? "unknown error"}`);
 }
 
-function put(state, url, blob, onProgress) {
+function put(state, url, blob, checksum, onProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     state.xhrs.add(xhr);
     const done = () => state.xhrs.delete(xhr);
     xhr.open("PUT", url);
+    if (checksum) xhr.setRequestHeader("x-amz-checksum-crc32", checksum); // signed into the URL
     xhr.upload.onprogress = (e) => onProgress(e.loaded);
-    xhr.onload = () => { done(); resolve({ status: xhr.status, eTag: xhr.getResponseHeader("ETag") }); };
+    xhr.onload = () => {
+      done();
+      const ok = xhr.status >= 200 && xhr.status < 300;
+      resolve({ status: xhr.status, eTag: xhr.getResponseHeader("ETag"), body: ok ? "" : xhr.responseText });
+    };
     xhr.onerror = () => { done(); reject(new Error("Network error while uploading a part (check bucket CORS and connectivity).")); };
     xhr.onabort = () => { done(); reject(stopped()); };
     xhr.send(blob);
@@ -568,16 +619,27 @@ class UrlCache {
     this.state = state;
     this.partCount = partCount;
     this.pending = new Map(); // partNumber -> Promise<url>
+    this.signed = new Map(); // partNumber -> the checksum its URL was signed for
     this.batch = Math.max(state.config.urlBatchSize, state.config.concurrency);
   }
 
-  get(partNumber) {
+  get(partNumber, checksum) {
+    // A URL is signed for one checksum: when the part reads differently now, it needs a new one.
+    if (checksum && this.signed.get(partNumber) !== checksum) this.pending.delete(partNumber);
     if (!this.pending.has(partNumber)) {
+      if (checksum) this.signed.set(partNumber, checksum);
       const numbers = [];
-      for (let n = partNumber; n <= this.partCount && numbers.length < this.batch; n++) {
-        if (!this.pending.has(n) && !this.state.done.has(n)) numbers.push(n);
+      const body = { token: this.state.token, partNumbers: numbers };
+      if (checksum) {
+        // The checksum is signed into the URL, so a URL can only be had once its part has been read.
+        numbers.push(partNumber);
+        body.checksums = [checksum];
+      } else {
+        for (let n = partNumber; n <= this.partCount && numbers.length < this.batch; n++) {
+          if (!this.pending.has(n) && !this.state.done.has(n)) numbers.push(n);
+        }
       }
-      const request = api(this.state, "part-urls", { token: this.state.token, partNumbers: numbers })
+      const request = api(this.state, "part-urls", body)
         .then((r) => new Map(r.urls.map((u) => [u.partNumber, u.url])));
       for (const n of numbers) {
         const p = request.then((m) => {
@@ -809,7 +871,62 @@ function saveProgress(state) {
   let bytes = 0;
   for (const p of state.done.values()) bytes += p.size;
   state.record.uploadedBytes = bytes;
+  if (state.checksum) {
+    const sums = [];
+    for (const [n, p] of state.done) sums[n - 1] = p.checksum;
+    state.record.checksums = Array.from(sums, (c) => c ?? null);
+  }
   store.put(state.record);
+}
+
+// ---- CRC32 (part checksums) -------------------------------------------------------------
+
+function checksumAlgorithm(value) {
+  if (!value) return null;
+  if (value !== "crc32") throw new Error(`The server asks for "${value}" part checksums; this client supports crc32.`);
+  return value;
+}
+
+// Slicing-by-8 tables: CRC_TABLE[k * 256 + b] is the CRC register after byte b followed by k zero bytes.
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(8 * 256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  for (let n = 0; n < 256; n++) {
+    for (let k = 1; k < 8; k++) t[k * 256 + n] = t[t[(k - 1) * 256 + n] & 0xff] ^ (t[(k - 1) * 256 + n] >>> 8);
+  }
+  return t;
+})();
+
+function crc32Update(crc, bytes) {
+  const t = CRC_TABLE;
+  const len = bytes.length;
+  let c = crc;
+  let i = 0;
+  for (; i + 8 <= len; i += 8) {
+    const x = c ^ (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24));
+    c =
+      t[1792 + (x & 0xff)] ^ t[1536 + ((x >>> 8) & 0xff)] ^ t[1280 + ((x >>> 16) & 0xff)] ^ t[1024 + (x >>> 24)] ^
+      t[768 + bytes[i + 4]] ^ t[512 + bytes[i + 5]] ^ t[256 + bytes[i + 6]] ^ t[bytes[i + 7]];
+  }
+  for (; i < len; i++) c = t[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  return c >>> 0;
+}
+
+/** CRC32 of a Blob as storage expects it: the 4 big-endian bytes, base64. Streams, so a part is never held in memory. */
+async function crc32Of(blob) {
+  let c = 0xffffffff;
+  const reader = blob.stream().getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    c = crc32Update(c, value);
+  }
+  c = (c ^ 0xffffffff) >>> 0;
+  return btoa(String.fromCharCode(c >>> 24, (c >>> 16) & 0xff, (c >>> 8) & 0xff, c & 0xff));
 }
 
 /** The upload ended (completed, failed or cancelled): there is nothing left to resume. */

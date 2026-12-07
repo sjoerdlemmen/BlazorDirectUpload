@@ -15,6 +15,8 @@ multipart URLs. The bytes never pass through your .NET server and never enter We
 - **Pauses by itself while the browser is offline** and continues when the connection is back,
   instead of burning its retries
 - Optional **drop zone** (`<DirectUploadDropZone>`): drag and drop or click to choose, unstyled
+- Optional **part checksums** (`PartChecksums`): storage verifies a CRC32 of every part, and a resumed
+  upload sends again the parts whose content changed since the first attempt
 - Targets **.NET 8 and .NET 10** (net8.0 and net10.0 builds in both packages)
 - The full end-to-end suite passes against Cloudflare R2 as well as a local S3-compatible server
 - Stateless, tamper-proof server: an HMAC-signed upload token binds key, upload id, user and size
@@ -191,6 +193,39 @@ builder.Services.AddDirectUploadClient(o =>
   `DiscardResumableUploadAsync(id)` (aborts it on the server). Uploads running in another tab are not
   listed; Web Locks keep two tabs from resuming the same upload.
 - A **failed** upload is aborted as before and cannot be resumed.
+- Without `PartChecksums`, resume trusts that a file with the same name, size and last-modified time
+  has the same content. With it, the parts already in storage are read again and checked (below).
+
+### Part checksums
+
+```csharp
+builder.Services.AddDirectUpload(o =>
+{
+    // ...
+    o.PartChecksums = true;
+});
+```
+
+The browser computes a CRC32 of every part before it is sent. The server signs it into that part's
+presigned URL and the browser sends it as `x-amz-checksum-crc32`, so storage refuses a part whose bytes
+do not match (`400 BadDigest`), for example because they were corrupted on the way; such a part is
+retried. A file that changes while it is being uploaded fails the upload (storage refuses the part, or
+the browser already refuses to read the changed file) instead of storing a mix of old and new content.
+The finished object carries a composite CRC32 (`HeadObject` with `ChecksumMode = ENABLED`; verified on
+R2 and RustFS).
+
+- With `Resumable`, the checksums are kept in the resume record. A resumed upload first reads the
+  parts that are already in storage again (locally; no progress is reported meanwhile), and sends again
+  those whose checksum no longer matches the file.
+- Part URLs are requested one part at a time, once its checksum is known (`UrlBatchSize` does not
+  apply). Reading a part for its checksum is fast (several hundred MB/s) and streams, so no part is
+  held in memory.
+- The storage must support `x-amz-checksum-crc32` on part uploads. Verified with Cloudflare R2 and
+  RustFS (MinIO-style); AWS S3 documents it. Cloudflare R2 does **not** support SHA-256 part checksums,
+  which is why this is CRC32. The bucket CORS rule must allow the header; `AllowedHeaders: ["*"]` (as
+  below) does.
+- Off by default. Switching it on applies to uploads started afterwards. The browser must run
+  DirectUpload.Blazor 0.4 or later; an older client gets a 400 on its first `part-urls` request.
 
 ## Bucket CORS
 
@@ -272,7 +307,8 @@ multipart uploads after N days (check whether your bucket already has the defaul
   its lifetime. It is still bound to the user who started the upload, so another user on the same
   browser cannot continue it; script running on your origin can read it, as it can read the page.
 - **Presigned URLs are narrow.** Each URL permits one `PUT` of one part of one upload, for
-  `UrlExpiry` (default 1 hour). URLs are requested in batches as the upload progresses.
+  `UrlExpiry` (default 1 hour). URLs are requested in batches as the upload progresses; with
+  `PartChecksums` one at a time, each also bound to the CRC32 of its part's content.
 - **Authorization is yours.** Chain `.RequireAuthorization(...)` on `MapDirectUpload`. Endpoints take
   JSON bodies only, so cross-site form posts cannot reach them; cookies are sent `same-origin`.
   Bearer-token apps pass headers via `DirectUploadClientOptions.Headers`.
@@ -318,6 +354,7 @@ builder.Services.AddDirectUpload(o => { /* ... */ });
 | `KeyPrefix` | `uploads/` | default key policy |
 | `AllowedContentTypes` | any | default key policy; supports `video/*` |
 | `UserIdResolver` | NameIdentifier claim → identity name → `""` | the id tokens are bound to |
+| `PartChecksums` | false | storage verifies a CRC32 of every part; resume re-checks stored parts (see [Part checksums](#part-checksums)) |
 
 | Client (`DirectUploadClientOptions`) | Default | |
 |---|---|---|
@@ -325,7 +362,7 @@ builder.Services.AddDirectUpload(o => { /* ... */ });
 | `Concurrency` | 4 | parallel part uploads |
 | `MaxAttempts` | 5 | per part; then the upload fails and is aborted |
 | `ProgressIntervalMs` | 250 | progress callbacks into .NET at most 4×/s |
-| `UrlBatchSize` | 50 | part URLs per `part-urls` request |
+| `UrlBatchSize` | 50 | part URLs per `part-urls` request (one per request with `PartChecksums`) |
 | `Headers` | none | extra headers for the endpoint calls (not sent to storage) |
 | `Resumable` | false | continue an interrupted upload when the same file is picked again |
 | `ResumeScope` | none | separates resumable uploads, e.g. per user or target folder |
@@ -362,8 +399,8 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`: full build and test
 
 ## Limitations
 
-See [docs/roadmap.md](docs/roadmap.md): no Azure Blob Storage, no thumbnails or ready-made UI themes,
-no per-part checksums, and a resumed upload trusts that a file with the same name, size and
+See [docs/roadmap.md](docs/roadmap.md): no Azure Blob Storage, no thumbnails or ready-made UI themes.
+Without `PartChecksums`, a resumed upload trusts that a file with the same name, size and
 last-modified time has the same content (the final size check still applies).
 
 Changes per version: [CHANGELOG.md](CHANGELOG.md).

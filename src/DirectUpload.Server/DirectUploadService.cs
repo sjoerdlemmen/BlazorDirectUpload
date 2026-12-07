@@ -27,6 +27,7 @@ internal sealed class DirectUploadService(
     ILogger<DirectUploadService> logger)
 {
     public const int MaxPartUrlsPerRequest = 1000;
+    internal const string Crc32 = "crc32";
     private const int ListPartsPageSize = 1000;
 
     private DirectUploadOptions Options => options.Value;
@@ -54,11 +55,14 @@ internal sealed class DirectUploadService(
             BucketName = Options.BucketName,
             Key = decision.Key,
             ContentType = contentType,
+            // AWS S3 refuses part checksums on an upload created without an algorithm; R2 ignores this.
+            ChecksumAlgorithm = Options.PartChecksums ? ChecksumAlgorithm.CRC32 : null,
         }, ct);
 
         var token = new UploadToken(
             decision.Key, initiate.UploadId, userId, request.FileName, contentType, request.Size,
-            plan.PartSize, plan.PartCount, time.GetUtcNow().Add(Options.TokenLifetime).ToUnixTimeSeconds());
+            plan.PartSize, plan.PartCount, time.GetUtcNow().Add(Options.TokenLifetime).ToUnixTimeSeconds(),
+            Options.PartChecksums ? Crc32 : null);
 
         logger.LogInformation("Upload started: {Key} ({Parts} parts of {PartSize} bytes, {Size} bytes total)",
             token.Key, plan.PartCount, plan.PartSize, request.Size);
@@ -71,6 +75,7 @@ internal sealed class DirectUploadService(
             PartSize = plan.PartSize,
             PartCount = plan.PartCount,
             ExpiresAt = token.ExpiresAtUnix,
+            ChecksumAlgorithm = token.Checksum,
         };
     }
 
@@ -129,12 +134,25 @@ internal sealed class DirectUploadService(
         if (request.PartNumbers.Length is 0 or > MaxPartUrlsPerRequest)
             throw new UploadRequestException(400, $"Request between 1 and {MaxPartUrlsPerRequest} part numbers.");
 
-        var urls = new List<PartUrl>(request.PartNumbers.Length);
-        foreach (var partNumber in request.PartNumbers.Distinct())
+        var checksums = token.Checksum is null ? null : request.Checksums;
+        if (token.Checksum is not null && checksums?.Length != request.PartNumbers.Length)
+            throw new UploadRequestException(400, "This upload needs a CRC32 checksum for every requested part (DirectUploadOptions.PartChecksums).");
+        for (var i = 0; i < request.PartNumbers.Length; i++)
         {
-            if (partNumber < 1 || partNumber > token.PartCount)
-                throw new UploadRequestException(400, $"Part number {partNumber} is outside 1..{token.PartCount}.");
-            urls.Add(new PartUrl { PartNumber = partNumber, Url = await PresignPartAsync(token, partNumber) });
+            if (request.PartNumbers[i] < 1 || request.PartNumbers[i] > token.PartCount)
+                throw new UploadRequestException(400, $"Part number {request.PartNumbers[i]} is outside 1..{token.PartCount}.");
+            if (checksums is not null)
+                RequireCrc32(checksums[i], request.PartNumbers[i]);
+        }
+
+        var urls = new List<PartUrl>(request.PartNumbers.Length);
+        for (var i = 0; i < request.PartNumbers.Length; i++)
+        {
+            var partNumber = request.PartNumbers[i];
+            if (urls.Exists(u => u.PartNumber == partNumber))
+                continue;
+            var checksum = checksums?[i];
+            urls.Add(new PartUrl { PartNumber = partNumber, Url = await PresignPartAsync(token, partNumber, checksum) });
         }
         return new PartUrlsResponse { Urls = [.. urls] };
     }
@@ -143,6 +161,9 @@ internal sealed class DirectUploadService(
     {
         var token = Validate(request.Token, http);
         ValidateParts(request.Parts, token.PartCount);
+        if (token.Checksum is not null)
+            foreach (var part in request.Parts)
+                RequireCrc32(part.Checksum, part.PartNumber);
 
         CompleteMultipartUploadResponse completed;
         try
@@ -152,10 +173,13 @@ internal sealed class DirectUploadService(
                 BucketName = Options.BucketName,
                 Key = token.Key,
                 UploadId = token.UploadId,
-                PartETags = request.Parts.OrderBy(p => p.PartNumber).Select(p => new PartETag(p.PartNumber, p.ETag)).ToList(),
+                PartETags = request.Parts.OrderBy(p => p.PartNumber).Select(p => new PartETag(p.PartNumber, p.ETag)
+                {
+                    ChecksumCRC32 = token.Checksum is null ? null : p.Checksum,
+                }).ToList(),
             }, ct);
         }
-        catch (AmazonS3Exception ex) when (ex.ErrorCode is "InvalidPart" or "InvalidPartOrder" or "EntityTooSmall" or "NoSuchUpload")
+        catch (AmazonS3Exception ex) when (ex.ErrorCode is "InvalidPart" or "InvalidPartOrder" or "EntityTooSmall" or "NoSuchUpload" or "BadDigest")
         {
             throw new UploadRequestException(400, $"Storage rejected the upload ({ex.ErrorCode}): {ex.Message}");
         }
@@ -230,10 +254,20 @@ internal sealed class DirectUploadService(
         };
     }
 
-    private Task<string> PresignPartAsync(UploadToken token, int partNumber)
+    /// <summary>A base64 CRC32 (4 bytes), or a 400 that says which part lacks one.</summary>
+    internal static string RequireCrc32(string? checksum, int partNumber)
+    {
+        Span<byte> bytes = stackalloc byte[8];
+        if (string.IsNullOrEmpty(checksum) || checksum.Length != 8 ||
+            !Convert.TryFromBase64String(checksum, bytes, out var written) || written != 4)
+            throw new UploadRequestException(400, $"Part {partNumber} needs a base64 CRC32 checksum (DirectUploadOptions.PartChecksums).");
+        return checksum;
+    }
+
+    private Task<string> PresignPartAsync(UploadToken token, int partNumber, string? checksum)
     {
         var serviceUrl = s3.Config.ServiceURL;
-        return s3.GetPreSignedURLAsync(new GetPreSignedUrlRequest
+        var request = new GetPreSignedUrlRequest
         {
             BucketName = Options.BucketName,
             Key = token.Key,
@@ -245,7 +279,12 @@ internal sealed class DirectUploadService(
             Protocol = serviceUrl is not null && serviceUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
                 ? Protocol.HTTP
                 : Protocol.HTTPS,
-        });
+        };
+        // A signed header: storage refuses the PUT unless the browser sends exactly this value, and
+        // refuses the part (400 BadDigest) when the bytes do not match it.
+        if (checksum is not null)
+            request.Headers["x-amz-checksum-crc32"] = checksum;
+        return s3.GetPreSignedURLAsync(request);
     }
 
     private static UploadLifecycleContext ToContext(UploadToken token, HttpContext http) =>

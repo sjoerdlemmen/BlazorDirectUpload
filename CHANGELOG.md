@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Part checksums** (`DirectUploadOptions.PartChecksums`, off by default): the browser computes a
+  CRC32 of every part, the server signs it into the part's presigned URL, and storage refuses a part
+  whose bytes do not match. A part corrupted on the way is retried; a file that changed during the
+  upload fails it instead of storing mixed content. A resumed upload re-reads the parts already in
+  storage and sends again those that changed since the first attempt. Needs storage that supports
+  `x-amz-checksum-crc32` on part uploads (AWS S3, Cloudflare R2, MinIO-style servers).
+
+### Changed
+- A failed part reports the storage error code when the response has one, e.g.
+  `storage returned HTTP 400 (InvalidRequest)`.
+
+### Upgrading
+- `PartChecksums` needs DirectUpload.Blazor 0.4 or later in the browser; update both packages together.
+
 ## 0.3.0 (2026-12-05)
 
 ### Added

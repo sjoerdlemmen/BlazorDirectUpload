@@ -290,6 +290,171 @@ public class DirectUploadServiceTests
         Assert.Equal(403, ex.StatusCode);
         await _s3.DidNotReceiveWithAnyArgs().ListPartsAsync(default(ListPartsRequest)!, default);
     }
+
+    // ---- part checksums (v0.4) ----
+
+    private const string Crc = "y/Q5Jg=="; // CRC32 of "123456789"
+
+    private static string TokenPayload(string token)
+    {
+        var b64 = token[..token.IndexOf('.')].Replace('-', '+').Replace('_', '/');
+        return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=')));
+    }
+
+    [Fact]
+    public async Task Without_part_checksums_nothing_changes_on_the_wire_or_in_the_token()
+    {
+        var started = await StartAsync();
+
+        Assert.Null(started.ChecksumAlgorithm);
+        Assert.DoesNotContain("\"ck\"", TokenPayload(started.Token));
+        await _s3.Received(1).InitiateMultipartUploadAsync(
+            Arg.Is<InitiateMultipartUploadRequest>(r => r.ChecksumAlgorithm == null), Arg.Any<CancellationToken>());
+
+        await CreateService().GetPartUrlsAsync(new PartUrlsRequest { Token = started.Token, PartNumbers = [1], Checksums = [Crc] }, User("alice"));
+        await _s3.Received(1).GetPreSignedURLAsync(Arg.Is<GetPreSignedUrlRequest>(r => r.Headers.Count == 0));
+    }
+
+    [Fact]
+    public async Task With_part_checksums_start_creates_a_crc32_upload_and_tells_the_client()
+    {
+        _options.PartChecksums = true;
+
+        var started = await StartAsync();
+
+        Assert.Equal("crc32", started.ChecksumAlgorithm);
+        Assert.Contains("\"ck\":\"crc32\"", TokenPayload(started.Token));
+        await _s3.Received(1).InitiateMultipartUploadAsync(
+            Arg.Is<InitiateMultipartUploadRequest>(r => r.ChecksumAlgorithm == ChecksumAlgorithm.CRC32), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Part_urls_sign_each_parts_checksum_as_a_header()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+
+        var response = await CreateService().GetPartUrlsAsync(
+            new PartUrlsRequest { Token = started.Token, PartNumbers = [2, 3], Checksums = [Crc, "AAAAAA=="] }, User("alice"));
+
+        Assert.Equal([2, 3], response.Urls.Select(u => u.PartNumber));
+        await _s3.Received(1).GetPreSignedURLAsync(Arg.Is<GetPreSignedUrlRequest>(r => r.PartNumber == 2 && r.Headers["x-amz-checksum-crc32"] == Crc));
+        await _s3.Received(1).GetPreSignedURLAsync(Arg.Is<GetPreSignedUrlRequest>(r => r.PartNumber == 3 && r.Headers["x-amz-checksum-crc32"] == "AAAAAA=="));
+    }
+
+    [Fact]
+    public async Task Part_urls_keep_the_first_checksum_of_a_repeated_part_number()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+
+        var response = await CreateService().GetPartUrlsAsync(
+            new PartUrlsRequest { Token = started.Token, PartNumbers = [1, 1], Checksums = [Crc, "AAAAAA=="] }, User("alice"));
+
+        Assert.Single(response.Urls);
+        await _s3.Received(1).GetPreSignedURLAsync(Arg.Is<GetPreSignedUrlRequest>(r => r.Headers["x-amz-checksum-crc32"] == Crc));
+    }
+
+    public static TheoryData<string[]?> MissingOrInvalidChecksums => new()
+    {
+        null,
+        Array.Empty<string>(),
+        new[] { "" },
+        new[] { "not base64" },
+        new[] { "AAAAAAAA" },     // 6 bytes
+        new[] { "AAAA" },         // 3 bytes
+        new[] { Crc, Crc },       // more checksums than part numbers
+    };
+
+    [Theory]
+    [MemberData(nameof(MissingOrInvalidChecksums))]
+    public async Task Part_urls_without_a_valid_checksum_per_part_are_rejected_when_the_upload_uses_them(string[]? checksums)
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() => CreateService().GetPartUrlsAsync(
+            new PartUrlsRequest { Token = started.Token, PartNumbers = [1], Checksums = checksums }, User("alice")));
+
+        Assert.Equal(400, ex.StatusCode);
+        Assert.Contains("CRC32", ex.Message);
+        await _s3.DidNotReceiveWithAnyArgs().GetPreSignedURLAsync(default!);
+    }
+
+    [Fact]
+    public async Task Part_urls_validate_every_checksum_before_presigning_any()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() => CreateService().GetPartUrlsAsync(
+            new PartUrlsRequest { Token = started.Token, PartNumbers = [1, 2, 1], Checksums = [Crc, Crc, "bad"] }, User("alice")));
+
+        Assert.Contains("Part 1", ex.Message);
+        await _s3.DidNotReceiveWithAnyArgs().GetPreSignedURLAsync(default!);
+    }
+
+    [Fact]
+    public async Task An_upload_keeps_the_checksum_setting_it_was_started_with()
+    {
+        var started = await StartAsync(); // without checksums
+        _options.PartChecksums = true;     // switched on while the upload is in flight
+
+        await CreateService().GetPartUrlsAsync(new PartUrlsRequest { Token = started.Token, PartNumbers = [1] }, User("alice"));
+
+        await _s3.Received(1).GetPreSignedURLAsync(Arg.Is<GetPreSignedUrlRequest>(r => r.Headers.Count == 0));
+    }
+
+    [Fact]
+    public async Task Complete_passes_the_part_checksums_to_storage()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+        _s3.GetObjectMetadataAsync("bucket", started.Key, Arg.Any<CancellationToken>())
+            .Returns(new GetObjectMetadataResponse { ContentLength = 12 * MiB });
+        var parts = Parts(3);
+        foreach (var part in parts) part.Checksum = Crc;
+
+        await CreateService().CompleteAsync(new CompleteUploadRequest { Token = started.Token, Parts = parts }, User("alice"), default);
+
+        await _s3.Received(1).CompleteMultipartUploadAsync(
+            Arg.Is<CompleteMultipartUploadRequest>(r => r.PartETags.Count == 3 && r.PartETags.All(p => p.ChecksumCRC32 == Crc)),
+            Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Complete_without_part_checksums_is_rejected_when_the_upload_uses_them()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+        var parts = Parts(3);
+        parts[0].Checksum = Crc;
+        parts[1].Checksum = Crc;
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() =>
+            CreateService().CompleteAsync(new CompleteUploadRequest { Token = started.Token, Parts = parts }, User("alice"), default));
+
+        Assert.Equal(400, ex.StatusCode);
+        Assert.Contains("Part 3", ex.Message);
+        await _s3.DidNotReceiveWithAnyArgs().CompleteMultipartUploadAsync(default(CompleteMultipartUploadRequest)!, default);
+    }
+
+    [Fact]
+    public async Task Storage_rejecting_a_part_checksum_on_complete_becomes_a_client_error()
+    {
+        _options.PartChecksums = true;
+        var started = await StartAsync();
+        _s3.CompleteMultipartUploadAsync(Arg.Any<CompleteMultipartUploadRequest>(), Arg.Any<CancellationToken>())
+            .ThrowsAsync(new AmazonS3Exception("checksum mismatch") { ErrorCode = "BadDigest" });
+        var parts = Parts(3);
+        foreach (var part in parts) part.Checksum = Crc;
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() =>
+            CreateService().CompleteAsync(new CompleteUploadRequest { Token = started.Token, Parts = parts }, User("alice"), default));
+
+        Assert.Equal(400, ex.StatusCode);
+        Assert.Contains("BadDigest", ex.Message);
+    }
 }
 
 public class DefaultUploadKeyPolicyTests

@@ -19,7 +19,10 @@ internal sealed record UploadToken(
     [property: JsonPropertyName("s")] long Size,
     [property: JsonPropertyName("ps")] long PartSize,
     [property: JsonPropertyName("pc")] int PartCount,
-    [property: JsonPropertyName("exp")] long ExpiresAtUnix);
+    [property: JsonPropertyName("exp")] long ExpiresAtUnix,
+    // Checksum algorithm every part must carry ("crc32"), or null. Omitted when null, so tokens without
+    // checksums keep the v0.3 shape and v0.3 tokens read as "no checksums".
+    [property: JsonPropertyName("ck"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Checksum = null);
 
 internal enum TokenValidation { Valid, Malformed, BadSignature, Expired, WrongUser }
 
