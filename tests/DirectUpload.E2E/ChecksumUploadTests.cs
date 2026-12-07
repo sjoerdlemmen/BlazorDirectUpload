@@ -153,6 +153,29 @@ public sealed class ChecksumUploadTests(ChecksumSampleAppFixture app) : E2ETestB
         Assert.Equal(Sha256(File.OpenRead(file)), Sha256(stored.ResponseStream));
     }
 
+    /// <summary>Opt-in, like <see cref="UploadTests.Large_file_uploads"/>: set DIRECTUPLOAD_LARGE_FILE_GB.</summary>
+    [SkippableLargeFileFact]
+    public async Task Large_file_uploads_with_checksums()
+    {
+        var gib = long.Parse(Environment.GetEnvironmentVariable("DIRECTUPLOAD_LARGE_FILE_GB")!);
+        var file = CreateFile("large-checked.bin", gib * 1024 * MiB);
+        await OpenAsync("server", "Server");
+
+        await _page.GetByTestId("file-input").SetInputFilesAsync(file);
+
+        var upload = Upload("large-checked.bin");
+        await Expect(upload).ToHaveAttributeAsync("data-status", "Completed", new() { Timeout = 60 * 60_000 });
+        var meta = await App.S3.GetObjectMetadataAsync(new GetObjectMetadataRequest
+        {
+            BucketName = SampleAppFixture.Bucket,
+            Key = await upload.GetByTestId("result-key").InnerTextAsync(),
+            ChecksumMode = ChecksumMode.ENABLED,
+        });
+        Assert.Equal(gib * 1024 * MiB, meta.ContentLength);
+        var parts = (int)Math.Ceiling(gib * 1024.0 / SampleAppFixture.PartSizeMiB);
+        Assert.EndsWith($"-{parts}", meta.ChecksumCRC32);
+    }
+
     private void RecordChecksumHeaders() => _page.Request += (_, r) =>
     {
         if (r.Method == "PUT" && StorageParts.IsMatch(r.Url) && r.Headers.TryGetValue("x-amz-checksum-crc32", out var value))

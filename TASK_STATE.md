@@ -56,6 +56,9 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
       checksum changes, all checksums validated before presigning; docs: Blazor 0.4+ needed, resume
       re-read cost, file-change wording
 - [x] README, design.md, roadmap.md, CHANGELOG (Unreleased)
+- [x] Hands-on (2026-12-08, R2): 1 GiB with checksums 24 s vs 20 s without (5 MiB parts, opt-in
+      `Large_file_uploads_with_checksums`); sample in the browser with PartChecksums on: 40 MiB, 3
+      part-urls calls, CRC32 header per PUT, object `...-3` CRC32 and content verified; R2 cleaned up
 - [ ] Release 0.4.0 (version bump, CHANGELOG date, tag) after go-ahead
 
 ## Decisions
