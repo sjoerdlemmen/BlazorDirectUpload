@@ -1,7 +1,7 @@
 # TASK_STATE — BlazorDirectUpload
 
 v0.1.0 is public on GitHub (sjoerdlemmen/BlazorDirectUpload) and nuget.org (Trusted Publishing via
-release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
+release.yml on a `v*` tag). v0.3.0 is released (tag v0.3.0, nuget.org); v0.4.0 is prepared.
 
 ## v0.2 plan / status
 - [x] Libraries multi-target net8.0 + net10.0 (unit tests run on both); sample packages bumped past
@@ -59,7 +59,8 @@ release.yml on a `v*` tag). v0.2.0 is released (tag v0.2.0, nuget.org).
 - [x] Hands-on (2026-12-08, R2): 1 GiB with checksums 24 s vs 20 s without (5 MiB parts, opt-in
       `Large_file_uploads_with_checksums`); sample in the browser with PartChecksums on: 40 MiB, 3
       part-urls calls, CRC32 header per PUT, object `...-3` CRC32 and content verified; R2 cleaned up
-- [ ] Release 0.4.0 (version bump, CHANGELOG date, tag) after go-ahead
+- [x] Version 0.4.0, CHANGELOG 0.4.0 (2026-12-08); release commit + annotated tag v0.4.0 prepared locally
+- [ ] Sjoerd pushes main, then the tag; check the Release workflow and nuget.org
 
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS

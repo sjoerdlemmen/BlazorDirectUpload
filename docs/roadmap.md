@@ -15,5 +15,5 @@ Done in v0.2: pause/resume within a session, resume after a page reload, speed a
 
 Done in v0.3: pause while offline, drop zone component.
 
-Done for v0.4: per-part CRC32 checksums signed into the presigned URLs (`PartChecksums`), also used
+Done in v0.4: per-part CRC32 checksums signed into the presigned URLs (`PartChecksums`), also used
 to re-check stored parts on resume.

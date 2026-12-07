@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-08)
 
 ### Added
 - **Part checksums** (`DirectUploadOptions.PartChecksums`, off by default): the browser computes a
