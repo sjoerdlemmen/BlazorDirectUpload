@@ -148,6 +148,27 @@ public abstract class E2ETestBase(SampleAppFixture app) : IAsyncLifetime
             await Expect(_page.GetByTestId("render-mode")).ToContainTextAsync(expectedRenderer);
     }
 
+    /// <summary>
+    /// The drop zone's listeners are attached in an interop call after the render that enables the input,
+    /// so a drop right after <see cref="OpenAsync"/> can still go unseen. Probe with a dragenter until the
+    /// zone reacts, then leave again.
+    /// </summary>
+    protected async Task WaitUntilDropZoneAttachedAsync()
+    {
+        await _page.WaitForFunctionAsync("""
+            () => {
+              const zone = document.querySelector("[data-testid=dropzone]");
+              const transfer = new DataTransfer();
+              transfer.items.add(new File([""], "probe"));
+              zone.dispatchEvent(new DragEvent("dragenter", { dataTransfer: transfer, bubbles: true, cancelable: true }));
+              const attached = zone.hasAttribute("data-dragover");
+              zone.dispatchEvent(new DragEvent("dragleave", { dataTransfer: transfer, bubbles: true }));
+              return attached;
+            }
+            """, null, new() { Timeout = 30_000 });
+        await Expect(_page.GetByTestId("dropzone")).Not.ToHaveAttributeAsync("data-dragover", "");
+    }
+
     protected async Task WaitForKeyAsync(string fileName)
     {
         var deadline = DateTime.UtcNow.AddSeconds(30);

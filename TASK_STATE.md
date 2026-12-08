@@ -1,7 +1,7 @@
 # TASK_STATE — BlazorDirectUpload
 
 v0.1.0 is public on GitHub (sjoerdlemmen/BlazorDirectUpload) and nuget.org (Trusted Publishing via
-release.yml on a `v*` tag). v0.3.0 is released (tag v0.3.0, nuget.org); v0.4.0 is prepared.
+release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
 
 ## v0.2 plan / status
 - [x] Libraries multi-target net8.0 + net10.0 (unit tests run on both); sample packages bumped past
@@ -60,7 +60,10 @@ release.yml on a `v*` tag). v0.3.0 is released (tag v0.3.0, nuget.org); v0.4.0 i
       `Large_file_uploads_with_checksums`); sample in the browser with PartChecksums on: 40 MiB, 3
       part-urls calls, CRC32 header per PUT, object `...-3` CRC32 and content verified; R2 cleaned up
 - [x] Version 0.4.0, CHANGELOG 0.4.0 (2026-12-08); release commit + annotated tag v0.4.0 prepared locally
-- [ ] Sjoerd pushes main, then the tag; check the Release workflow and nuget.org
+- [x] Pushed; Release workflow green, both packages 0.4.0 on nuget.org (2026-12-08)
+- [x] CI on the release commit failed once: `Two_quick_drops_upload_every_file_once` dropped before the
+      drop zone's listeners were attached (they are attached in an interop call after the render that
+      enables the input). Drop tests now wait via `WaitUntilDropZoneAttachedAsync`; test-only fix.
 
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS

@@ -381,6 +381,7 @@ public sealed partial class UploadTests(SampleAppFixture app) : E2ETestBase(app)
     public async Task Dropped_files_that_do_not_match_accept_are_rejected()
     {
         await OpenAsync("server", "Server");
+        await WaitUntilDropZoneAttachedAsync();
         // The sample accepts everything; narrow it in the page (the drop zone reads accept at drop time).
         await _page.GetByTestId("file-input").EvaluateAsync("input => input.accept = '.png,image/*'");
         var files = await DataTransferAsync(("photo.png", 1024), ("notes.txt", 10));
@@ -396,6 +397,7 @@ public sealed partial class UploadTests(SampleAppFixture app) : E2ETestBase(app)
     public async Task Two_quick_drops_upload_every_file_once()
     {
         await OpenAsync("server", "Server");
+        await WaitUntilDropZoneAttachedAsync();
 
         // The second drop replaces the input's files before .NET (a round trip away) handles the first.
         await _page.EvaluateAsync("""
