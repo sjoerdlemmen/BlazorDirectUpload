@@ -1,7 +1,7 @@
 # TASK_STATE — BlazorDirectUpload
 
 v0.1.0 is public on GitHub (sjoerdlemmen/BlazorDirectUpload) and nuget.org (Trusted Publishing via
-release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
+release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org); v0.4.1 is prepared.
 
 ## v0.2 plan / status
 - [x] Libraries multi-target net8.0 + net10.0 (unit tests run on both); sample packages bumped past
@@ -77,7 +77,8 @@ release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
       no `*`), before the key policy; 15 unit tests (83 on net8.0)
 - [x] `DebugType embedded` + `ContinuousIntegrationBuild` on GitHub Actions; checked: PDB and Source Link
       in the DLL, `/_/` paths in a CI-style build
-- [x] CHANGELOG (Unreleased)
+- [x] Version 0.4.1, CHANGELOG 0.4.1 (2026-12-20); release commit + annotated tag v0.4.1 prepared locally
+- [ ] Sjoerd pushes main, then the tag; check the Release workflow and nuget.org
 - [x] Verified on SDK 10.0.405 (after the .NET 10 SDK was repaired): solution builds with 0 warnings,
       unit tests 83/83 on net8.0 and net10.0, E2E 33 passed + 2 opt-in skipped against RustFS. Audit check:
       a net10.0 project on Components.Web 10.0.0 or 10.0.15 fails restore with NU1903 (Validation), 10.0.16 is clean

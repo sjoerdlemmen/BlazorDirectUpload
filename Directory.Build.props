@@ -8,7 +8,7 @@
     <DebugType>embedded</DebugType>
     <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
 
-    <Version>0.4.0</Version>
+    <Version>0.4.1</Version>
     <Authors>Sjoerd Lemmen</Authors>
     <Copyright>Copyright (c) 2026 Sjoerd Lemmen</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

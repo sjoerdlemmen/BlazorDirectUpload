@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-20)
 
 ### Fixed
 - **Security:** a wildcard in `AllowedContentTypes` was a prefix match, so `video/*` accepted
