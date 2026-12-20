@@ -82,6 +82,68 @@ public class DirectUploadServiceTests
         Assert.Contains("video/mp4", ex.Message);
     }
 
+    private Task<StartUploadResponse> StartWithTypeAsync(string contentType, IUploadKeyPolicy? policy = null) =>
+        new DirectUploadService(
+                _s3, Options.Create(_options), policy ?? new DefaultUploadKeyPolicy(Options.Create(_options)), _lifecycle,
+                new UploadTokenSigner(_options.SigningKey, _time), _time, NullLogger<DirectUploadService>.Instance)
+            .StartAsync(new StartUploadRequest { FileName = "movie.mp4", ContentType = contentType, Size = MiB }, User("alice"), default);
+
+    // A browser reads the last type of a comma-separated Content-Type, so "video/mp4, text/html" would be
+    // served as HTML while a prefix check on "video/*" sees video.
+    [Theory]
+    [InlineData("video/mp4, text/html")]
+    [InlineData("video/mp4,text/html")]
+    [InlineData("video/mp4; a=\"x,y\"")]
+    [InlineData("video/mp4\r\nX-Injected: 1")]
+    [InlineData("video/")]
+    [InlineData("video")]
+    [InlineData("video/mp4 text/html")]
+    [InlineData("video/*")]
+    [InlineData("*/*")]
+    public async Task Start_rejects_a_content_type_that_is_not_one_media_type(string contentType)
+    {
+        _options.AllowedContentTypes.Add("video/*");
+
+        var ex = await Assert.ThrowsAsync<UploadRequestException>(() => StartWithTypeAsync(contentType));
+
+        Assert.Equal(400, ex.StatusCode);
+        await _s3.DidNotReceiveWithAnyArgs().InitiateMultipartUploadAsync(default(InitiateMultipartUploadRequest)!, default);
+    }
+
+    [Fact]
+    public async Task Start_checks_the_content_type_before_a_custom_policy_sees_it()
+    {
+        var policy = Substitute.For<IUploadKeyPolicy>();
+
+        await Assert.ThrowsAsync<UploadRequestException>(() => StartWithTypeAsync("image/png, text/html", policy));
+
+        await policy.DidNotReceiveWithAnyArgs().DecideAsync(default!, default);
+    }
+
+    [Theory]
+    [InlineData("video/mp4")]
+    [InlineData("VIDEO/MP4")]
+    [InlineData("video/mp4; codecs=avc1")]
+    public async Task Start_accepts_a_single_media_type_under_a_wildcard(string contentType)
+    {
+        _options.AllowedContentTypes.Add("video/*");
+
+        await StartWithTypeAsync(contentType);
+
+        await _s3.Received(1).InitiateMultipartUploadAsync(
+            Arg.Is<InitiateMultipartUploadRequest>(r => r.ContentType == contentType), Arg.Any<CancellationToken>());
+    }
+
+    [Theory]
+    [InlineData("videos/mp4")]
+    [InlineData("text/html")]
+    public async Task Wildcard_matches_the_type_part_only(string contentType)
+    {
+        _options.AllowedContentTypes.Add("video/*");
+
+        await Assert.ThrowsAsync<UploadRequestException>(() => StartWithTypeAsync(contentType));
+    }
+
     [Fact]
     public async Task Part_urls_are_presigned_for_put_with_upload_id_and_http_for_http_endpoints()
     {

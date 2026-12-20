@@ -71,8 +71,10 @@ release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
 - [x] Components.Web minimum 8.0.0 / 10.0.16 (was 8.0.34 / 10.0.15). Not 10.0.0: Components.Forms pulls
       Microsoft.Extensions.Validation [10.0.0, 10.0.16) = GHSA-rqwp-67g9-2w53 (high, 2026-12-10), NU1903 is
       an error under TreatWarningsAsErrors. Sample bumped to 10.0.16 for the same advisory (10.0.15 was hit too)
-- [ ] Follow-up: wildcard `AllowedContentTypes` is a prefix match, so `video/*` accepts `video/mp4, text/html`
-      (browsers may take the last type); reject `,` / unparsable types. Not verified against a browser
+- [x] Wildcard `AllowedContentTypes` was a prefix match, so `video/*` accepted `video/mp4, text/html`
+      (browsers may take the last type; not verified against a browser). `StartAsync` now rejects (400)
+      anything but one concrete media type (`IsSingleMediaType`: no comma, `MediaTypeHeaderValue.TryParse`,
+      no `*`), before the key policy; 15 unit tests (83 on net8.0)
 - [x] `DebugType embedded` + `ContinuousIntegrationBuild` on GitHub Actions; checked: PDB and Source Link
       in the DLL, `/_/` paths in a CI-style build
 - [x] CHANGELOG (Unreleased)

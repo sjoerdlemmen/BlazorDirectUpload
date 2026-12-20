@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+- **Security:** a wildcard in `AllowedContentTypes` was a prefix match, so `video/*` accepted
+  `video/mp4, text/html`, which a browser may serve as HTML. `start` now refuses (400) a content type
+  that is not one concrete media type: commas, wildcards and malformed values are rejected before any
+  `IUploadKeyPolicy` runs, so custom policies are covered too.
+
 ### Changed
 - DirectUpload.Blazor on net8.0 depends on `Microsoft.AspNetCore.Components.Web` 8.0.0 instead of
   8.0.34, so installing it no longer forces apps onto a newer patch. On net10.0 the minimum moves

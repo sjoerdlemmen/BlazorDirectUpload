@@ -44,6 +44,8 @@ internal sealed class DirectUploadService(
 
         var userId = Options.UserIdResolver(http);
         var contentType = string.IsNullOrWhiteSpace(request.ContentType) ? "application/octet-stream" : request.ContentType;
+        if (!IsSingleMediaType(contentType))
+            throw new UploadRequestException(400, $"Content type '{contentType}' is not a single valid media type.");
         var decision = await keyPolicy.DecideAsync(new UploadRequestContext(request.FileName, contentType, request.Size, userId, http), ct);
         if (decision.Key is null)
             throw new UploadRequestException(400, decision.RejectionReason ?? "Upload rejected.");
@@ -289,4 +291,15 @@ internal sealed class DirectUploadService(
 
     private static UploadLifecycleContext ToContext(UploadToken token, HttpContext http) =>
         new(token.Key, token.UploadId, token.UserId, token.FileName, token.ContentType, token.Size, http);
+
+    /// <summary>
+    /// One concrete media type, parameters allowed. A browser reads the last type of a comma-separated
+    /// <c>Content-Type</c>, so <c>video/mp4, text/html</c> would pass a <c>video/*</c> check and be served
+    /// as HTML; commas are refused outright, quoted parameter values included.
+    /// </summary>
+    internal static bool IsSingleMediaType(string contentType) =>
+        !contentType.Contains(',')
+        && Microsoft.Net.Http.Headers.MediaTypeHeaderValue.TryParse(contentType, out var parsed)
+        && !parsed.MatchesAllTypes
+        && !parsed.MatchesAllSubTypes;
 }

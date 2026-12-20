@@ -310,7 +310,9 @@ multipart uploads after N days (check whether your bucket already has the defaul
   `UrlExpiry` (default 1 hour). URLs are requested in batches as the upload progresses; with
   `PartChecksums` one at a time, each also bound to the CRC32 of its part's content.
 - **The content type comes from the browser.** It is stored as the object's `Content-Type`, and
-  storage sends it back when the object is downloaded. By default every type is accepted. If uploads
+  storage sends it back when the object is downloaded. `start` refuses anything but one concrete
+  media type (no lists such as `video/mp4, text/html`, no wildcards), before any key policy runs;
+  beyond that, every type is accepted by default. If uploads
   are served from your app's own origin (a CDN path or proxy on your domain), an uploaded `text/html`
   page runs as your site: it can call your API with the user's cookies and read `localStorage`,
   resume tokens included. The same goes for `image/svg+xml`, `application/xhtml+xml` and XML types,
