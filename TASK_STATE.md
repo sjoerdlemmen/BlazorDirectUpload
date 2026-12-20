@@ -78,8 +78,9 @@ release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
 - [x] `DebugType embedded` + `ContinuousIntegrationBuild` on GitHub Actions; checked: PDB and Source Link
       in the DLL, `/_/` paths in a CI-style build
 - [x] CHANGELOG (Unreleased)
-- [ ] Build and unit tests on net10.0: this machine's .NET 10 SDK is broken (`sdk/10.0.402` holds only
-      `Roslyn`, no ASP.NET Core 10 runtime), so only net8.0 was checked locally (68/68); CI covers both
+- [x] Verified on SDK 10.0.405 (after the .NET 10 SDK was repaired): solution builds with 0 warnings,
+      unit tests 83/83 on net8.0 and net10.0, E2E 33 passed + 2 opt-in skipped against RustFS. Audit check:
+      a net10.0 project on Components.Web 10.0.0 or 10.0.15 fails restore with NU1903 (Validation), 10.0.16 is clean
 
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS
