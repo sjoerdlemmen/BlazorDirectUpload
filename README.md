@@ -309,6 +309,17 @@ multipart uploads after N days (check whether your bucket already has the defaul
 - **Presigned URLs are narrow.** Each URL permits one `PUT` of one part of one upload, for
   `UrlExpiry` (default 1 hour). URLs are requested in batches as the upload progresses; with
   `PartChecksums` one at a time, each also bound to the CRC32 of its part's content.
+- **The content type comes from the browser.** It is stored as the object's `Content-Type`, and
+  storage sends it back when the object is downloaded. By default every type is accepted. If uploads
+  are served from your app's own origin (a CDN path or proxy on your domain), an uploaded `text/html`
+  page runs as your site: it can call your API with the user's cookies and read `localStorage`,
+  resume tokens included. The same goes for `image/svg+xml`, `application/xhtml+xml` and XML types,
+  which can carry script. Serve uploads from a separate domain, ideally a different registrable
+  domain (`example-usercontent.com`, not a subdomain of your site). Where you cannot, restrict
+  `AllowedContentTypes` (note that `image/*` includes `image/svg+xml`; the option is applied by the
+  default key policy only, so a custom `IUploadKeyPolicy` must check types itself) or store a safe
+  type from your key policy (`UploadKeyDecision.Allow(key, "application/octet-stream")`), and serve
+  downloads with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
 - **Authorization is yours.** Chain `.RequireAuthorization(...)` on `MapDirectUpload`. Endpoints take
   JSON bodies only, so cross-site form posts cannot reach them; cookies are sent `same-origin`.
   Bearer-token apps pass headers via `DirectUploadClientOptions.Headers`.
@@ -352,7 +363,7 @@ builder.Services.AddDirectUpload(o => { /* ... */ });
 | `UrlExpiry` | 1 hour | per presigned part URL; expired URLs are refreshed |
 | `TokenLifetime` | 24 hours | longest an upload may take |
 | `KeyPrefix` | `uploads/` | default key policy |
-| `AllowedContentTypes` | any | default key policy; supports `video/*` |
+| `AllowedContentTypes` | any | default key policy; supports `video/*`; see [Security model](#security-model) |
 | `UserIdResolver` | NameIdentifier claim → identity name → `""` | the id tokens are bound to |
 | `PartChecksums` | false | storage verifies a CRC32 of every part; resume re-checks stored parts (see [Part checksums](#part-checksums)) |
 

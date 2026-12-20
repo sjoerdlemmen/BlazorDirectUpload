@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- DirectUpload.Blazor on net8.0 depends on `Microsoft.AspNetCore.Components.Web` 8.0.0 instead of
+  8.0.34, so installing it no longer forces apps onto a newer patch. On net10.0 the minimum moves
+  from 10.0.15 to 10.0.16: below that, Components.Web brings in a `Microsoft.Extensions.Validation`
+  with a high-severity advisory (GHSA-rqwp-67g9-2w53).
+- Both packages embed their PDB with Source Link, so you can step into the library while debugging.
+- README, security model: the stored content type is the one the browser sends. Served from your
+  own origin, an uploaded HTML or SVG file runs as your site; the README lists how to prevent that.
+
 ## 0.4.0 (2026-12-08)
 
 ### Added

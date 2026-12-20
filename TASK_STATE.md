@@ -65,6 +65,20 @@ release.yml on a `v*` tag). v0.4.0 is released (tag v0.4.0, nuget.org).
       drop zone's listeners were attached (they are attached in an interop call after the render that
       enables the input). Drop tests now wait via `WaitUntilDropZoneAttachedAsync`; test-only fix.
 
+## After v0.4 (Reddit feedback, 2026-12-20)
+- [x] README security model: browser-supplied content type, HTML/SVG served from the app's origin
+      (`image/*` includes SVG); separate domain, allowlist, key-policy override, attachment + nosniff
+- [x] Components.Web minimum 8.0.0 / 10.0.16 (was 8.0.34 / 10.0.15). Not 10.0.0: Components.Forms pulls
+      Microsoft.Extensions.Validation [10.0.0, 10.0.16) = GHSA-rqwp-67g9-2w53 (high, 2026-12-10), NU1903 is
+      an error under TreatWarningsAsErrors. Sample bumped to 10.0.16 for the same advisory (10.0.15 was hit too)
+- [ ] Follow-up: wildcard `AllowedContentTypes` is a prefix match, so `video/*` accepts `video/mp4, text/html`
+      (browsers may take the last type); reject `,` / unparsable types. Not verified against a browser
+- [x] `DebugType embedded` + `ContinuousIntegrationBuild` on GitHub Actions; checked: PDB and Source Link
+      in the DLL, `/_/` paths in a CI-style build
+- [x] CHANGELOG (Unreleased)
+- [ ] Build and unit tests on net10.0: this machine's .NET 10 SDK is broken (`sdk/10.0.402` holds only
+      `Roslyn`, no ASP.NET Core 10 runtime), so only net8.0 was checked locally (68/68); CI covers both
+
 ## Decisions
 - MinIO official images are gone (Docker Hub + quay.io refuse anonymous pulls, MinIO CE retired). Using RustFS
   (S3-compatible, MinIO-style) in docker-compose. Code is provider-agnostic.
